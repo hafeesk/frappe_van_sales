@@ -1,0 +1,23 @@
+[project]
+name = "van_sales"
+authors = [{ name = "VKR", email = "admin@example.com" }]
+description = "Backend API for the Van Sales Flutter app (ERPNext v14 / v15 / v16)"
+requires-python = ">=3.10"
+readme = "README.md"
+dynamic = ["version"]
+dependencies = []
+
+# setuptools (not flit) so the same repo also installs on v14 benches via setup.py
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = { attr = "van_sales.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["van_sales*"]
+
+[tool.bench.frappe-dependencies]
+frappe = ">=14.0.0,<17.0.0"
+erpnext = ">=14.0.0,<17.0.0"

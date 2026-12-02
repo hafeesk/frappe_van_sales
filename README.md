@@ -1,0 +1,46 @@
+# van_sales — Frappe app
+
+The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
+
+## What it adds
+- **API** (`van_sales/api.py`), called as `/api/method/van_sales.api.<name>` with token auth:
+  - `login(usr, pwd)` (guest, POST, rate-limited to 10 tries per 5 minutes): checks the normal ERPNext username/email and password. It returns the user's API key and secret (created on first login and reused on every device) and the POS Profiles the user may use.
+  - `ping(pos_profile)`: checks the login and POS Profile access.
+  - `bootstrap(pos_profile, territory=None)`: one call that returns item images, item groups (each with its own image or its nearest parent group's image), the profile (warehouse, price list, taxes, payment modes and their accounts), customers with credit limits, items, prices, barcodes, van `Bin` quantities and open invoices.
+  - `file(url)`: streams an Item or Item Group image (public or private) to the app with token auth.
+  - `push(pos_profile, docs)` (POST): creates the queued documents in order and returns a result for each one.
+    - Sales Invoice: submitted, with update stock from the van warehouse and the profile's tax template.
+    - Payment Entry: Receive, allocated to the given invoices. It can refer to an invoice in the same batch as `local:<id>`.
+    - Material Request: a Material Transfer into the van warehouse.
+- **Shifts:**
+  - `current_shift(pos_profile)`: returns the user's open shift, if any.
+  - `open_shift(pos_profile, balances)` (POST): creates and submits a POS Opening Entry for the signed-in user.
+  - `shift_summary(pos_profile, opening_entry)`: totals for the shift's invoices and payments, with expected amounts per payment mode.
+  - `close_shift(pos_profile, opening_entry, closing)` (POST): creates a POS Closing Entry with the counted amounts and submits it. If the submit is refused, it's kept as a draft and the reason is recorded in Error Log.
+  - Invoices and payments are linked to the shift through the custom field `van_pos_opening_entry`.
+- **Custom field** `van_sales_id` (unique) on Sales Invoice, Payment Entry and Material Request. A retried sync finds the existing document, so nothing is created twice.
+- **Role** `Van Sales User`.
+
+## Security
+- The user needs the **Van Sales User** role (or System Manager).
+- If the POS Profile has **Applicable for Users** filled in, the user must be listed there.
+- Once those checks pass, documents are created with `ignore_permissions`. Drivers don't need the broader Sales, Accounts or Stock roles.
+- ERPNext's own checks still apply: credit limits, stock availability, closed accounting periods and so on.
+- Failed pushes are recorded in **Error Log**.
+- **Signing a driver out of every device:** regenerate or clear their API secret on the User record (API Access). They then just sign in again.
+- **Two-factor authentication:** the app login does not ask for a 2FA code. If 2FA is turned on for drivers, review whether that's acceptable for this app.
+
+## Install
+```bash
+cd ~/frappe-bench
+bench get-app https://github.com/hafeesk/frappe_van_sales.git
+bench --site your.site install-app van_sales
+bench restart
+```
+
+**Packaging:** the app ships with both `setup.py` (with `requirements.txt` and `MANIFEST.in`) and a setuptools-based `pyproject.toml`. That way the same folder installs on v14 benches (setup.py) and on v15/v16 benches (pyproject).
+
+## Notes
+- **Batch-tracked items:** in Stock Settings, turn on automatic serial/batch bundle creation for outward transactions, so van invoices can pick batches automatically.
+- **Negative stock:** keep it disabled, so the van can't sell more than it holds.
+- **Unallocated payments:** any part of a payment not allocated to an invoice stays on the customer as an advance.

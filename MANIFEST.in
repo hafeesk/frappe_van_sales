@@ -1,0 +1,18 @@
+include MANIFEST.in
+include requirements.txt
+include *.json
+include *.md
+include *.py
+include *.txt
+recursive-include van_sales *.css
+recursive-include van_sales *.csv
+recursive-include van_sales *.html
+recursive-include van_sales *.ico
+recursive-include van_sales *.js
+recursive-include van_sales *.json
+recursive-include van_sales *.md
+recursive-include van_sales *.png
+recursive-include van_sales *.py
+recursive-include van_sales *.svg
+recursive-include van_sales *.txt
+recursive-exclude van_sales *.pyc

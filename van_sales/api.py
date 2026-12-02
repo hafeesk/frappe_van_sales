@@ -1,0 +1,643 @@
+"""REST API for the Van Sales mobile app.
+
+All endpoints are called as /api/method/van_sales.api.<name> with token auth
+(Authorization: token <api_key>:<api_secret>).
+
+Access rule: the user needs the "Van Sales User" role (or System Manager) and,
+if the POS Profile lists "Applicable for Users", must be one of them. Documents
+are then created with ignore_permissions, so drivers don't need broad
+Sales/Accounts/Stock roles on the desk.
+"""
+
+import json
+
+import frappe
+from frappe import _
+from frappe.core.doctype.user.user import User
+from frappe.rate_limiter import rate_limit
+from frappe.utils import cstr, flt, getdate, add_days, now_datetime, nowdate, nowtime, strip_html
+
+from erpnext.accounts.party import get_party_account
+from erpnext.controllers.accounts_controller import get_taxes_and_charges
+
+ROLE = "Van Sales User"
+TAX_FIELDS = ("charge_type", "account_head", "description", "rate", "cost_center", "included_in_print_rate", "row_id")
+
+
+# ----------------------------------------------------------------- helpers
+def _is_admin():
+    return "System Manager" in frappe.get_roles()
+
+
+def _check_role():
+    if ROLE not in frappe.get_roles() and not _is_admin():
+        frappe.throw(_("You need the {0} role to use the van sales app.").format(ROLE), frappe.PermissionError)
+
+
+def _profile(pos_profile):
+    """Validate access and return the POS Profile doc."""
+    if ROLE not in frappe.get_roles() and not _is_admin():
+        frappe.throw(_("You need the {0} role to use the van sales app.").format(ROLE), frappe.PermissionError)
+    if not pos_profile or not frappe.db.exists("POS Profile", pos_profile):
+        frappe.throw(_("POS Profile {0} not found").format(pos_profile))
+    p = frappe.get_cached_doc("POS Profile", pos_profile)
+    if p.disabled:
+        frappe.throw(_("POS Profile {0} is disabled").format(pos_profile))
+    users = [u.user for u in (p.get("applicable_for_users") or [])]
+    if users and frappe.session.user not in users and not _is_admin():
+        frappe.throw(_("You are not assigned to POS Profile {0}").format(pos_profile), frappe.PermissionError)
+    if not p.warehouse:
+        frappe.throw(_("Set a warehouse (the van) on POS Profile {0}").format(pos_profile))
+    return p
+
+
+def _modes(p):
+    rows = []
+    for row in p.get("payments") or []:
+        account = frappe.db.get_value(
+            "Mode of Payment Account",
+            {"parent": row.mode_of_payment, "parenttype": "Mode of Payment", "company": p.company},
+            "default_account",
+        )
+        if account:
+            rows.append({
+                "mode": row.mode_of_payment,
+                "type": frappe.db.get_value("Mode of Payment", row.mode_of_payment, "type"),
+                "account": account,
+                "default": row.get("default") or 0,
+            })
+    return rows
+
+
+def _taxes(p):
+    if not p.taxes_and_charges:
+        return []
+    rows = get_taxes_and_charges("Sales Taxes and Charges Template", p.taxes_and_charges) or []
+    return [{k: r.get(k) for k in TAX_FIELDS if r.get(k) is not None} for r in rows]
+
+
+def _existing(doctype, local_id):
+    return frappe.db.get_value(
+        doctype,
+        {"van_sales_id": local_id, "docstatus": ["!=", 2]},
+        ["name", "docstatus"],
+        as_dict=True,
+    )
+
+
+def _error_text(e):
+    msg = cstr(e) or e.__class__.__name__
+    return strip_html(msg).strip()
+
+
+def _item_groups(used):
+    """Item groups used by the van's items, each with an image: its own, else
+    the nearest parent group's image (so items without a picture still show one)."""
+    rows = {g.name: g for g in frappe.get_all("Item Group", fields=["name", "parent_item_group", "image", "lft"])}
+
+    def image_of(name, depth=0):
+        g = rows.get(name)
+        if not g or depth > 20:
+            return ""
+        return g.image or image_of(g.parent_item_group, depth + 1)
+
+    out = [{"name": n, "image": image_of(n), "lft": rows[n].lft if n in rows else 0} for n in used]
+    out.sort(key=lambda g: (g["lft"] or 0, g["name"]))
+    for g in out:
+        g.pop("lft")
+    return out
+
+
+@frappe.whitelist()
+def file(url):
+    """Streams an item / item group image to the app, so private files
+    (/private/files/...) also work with token auth."""
+    _check_role()
+    url = cstr(url)
+    if not (url.startswith("/files/") or url.startswith("/private/files/")):
+        frappe.throw(_("Not an attached file"))
+    name = frappe.db.get_value("File", {"file_url": url}, "name")
+    if not name:
+        frappe.throw(_("File not found"), frappe.DoesNotExistError)
+    f = frappe.get_doc("File", name)
+    if f.attached_to_doctype and f.attached_to_doctype not in ("Item", "Item Group"):
+        frappe.throw(_("Not permitted"), frappe.PermissionError)
+    frappe.local.response.filename = f.file_name
+    frappe.local.response.filecontent = f.get_content()
+    frappe.local.response.type = "download"
+    frappe.local.response.display_content_as = "inline"
+
+
+# ----------------------------------------------------------------- endpoints
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=10, seconds=300)
+def login(usr, pwd):
+    """Sign in with the normal ERPNext username/email and password.
+
+    Returns API credentials for this user (created on first login, reused
+    afterwards so several devices keep working) plus the POS Profiles the
+    user may use. The app then talks to the API with token auth, which does
+    not expire like a browser session, so it keeps working offline for days.
+    """
+    # same lookup as the ERPNext login page: email, username or mobile (per System Settings)
+    found = User.find_by_credentials(usr, pwd) if usr and pwd else None
+    if not found or not found.get("is_authenticated"):
+        frappe.throw(_("Incorrect username or password"), frappe.AuthenticationError)
+    if not found.get("enabled"):
+        frappe.throw(_("User {0} is disabled").format(found.name), frappe.AuthenticationError)
+    user = found.name
+
+    roles = frappe.get_roles(user)
+    if ROLE not in roles and "System Manager" not in roles:
+        frappe.throw(_("You need the {0} role to use the van sales app.").format(ROLE), frappe.PermissionError)
+
+    doc = frappe.get_doc("User", user)
+    changed = False
+    if not doc.api_key:
+        doc.api_key = frappe.generate_hash(length=15)
+        changed = True
+    secret = doc.get_password("api_secret", raise_exception=False) if doc.api_secret else None
+    if not secret:
+        secret = frappe.generate_hash(length=15)
+        doc.api_secret = secret
+        changed = True
+    if changed:
+        doc.flags.ignore_permissions = True
+        doc.save()
+        frappe.db.commit()
+
+    return {
+        "user": user,
+        "full_name": doc.full_name,
+        "api_key": doc.api_key,
+        "api_secret": secret,
+        "pos_profiles": _profiles_for(user, "System Manager" in roles),
+    }
+
+
+def _profiles_for(user, is_admin=False):
+    profiles = frappe.get_all("POS Profile", filters={"disabled": 0}, fields=["name", "warehouse", "company"], order_by="name asc")
+    assigned = {}
+    for r in frappe.get_all("POS Profile User", filters={"parenttype": "POS Profile"}, fields=["parent", "user"]):
+        assigned.setdefault(r.parent, set()).add(r.user)
+    return [
+        p for p in profiles
+        if p.warehouse and (is_admin or not assigned.get(p.name) or user in assigned[p.name])
+    ]
+
+
+@frappe.whitelist()
+def ping(pos_profile=None):
+    """Login check used by the app's setup screen."""
+    if pos_profile:
+        _profile(pos_profile)
+    return {"user": frappe.session.user, "full_name": frappe.utils.get_fullname(frappe.session.user)}
+
+
+@frappe.whitelist()
+def bootstrap(pos_profile, territory=None):
+    """Everything the app caches offline, in one call."""
+    p = _profile(pos_profile)
+    company = p.company
+
+    # customers (route = territory; also respects the profile's customer groups)
+    filters = {"disabled": 0}
+    if territory:
+        filters["territory"] = territory
+    groups = [g.customer_group for g in (p.get("customer_groups") or [])]
+    if groups:
+        filters["customer_group"] = ["in", groups]
+    customers = frappe.get_all(
+        "Customer",
+        filters=filters,
+        fields=["name", "customer_name", "mobile_no", "territory", "customer_group"],
+        order_by="customer_name asc",
+    )
+    names = [c.name for c in customers]
+    limits = {}
+    if names:
+        for r in frappe.get_all(
+            "Customer Credit Limit",
+            filters={"parenttype": "Customer", "parent": ["in", names], "company": company},
+            fields=["parent", "credit_limit"],
+        ):
+            limits[r.parent] = flt(r.credit_limit)
+    for c in customers:
+        c["credit_limit"] = limits.get(c.name, 0)
+
+    # items (respects the profile's item groups)
+    item_filters = {"disabled": 0, "is_sales_item": 1, "has_variants": 0}
+    item_groups = [g.item_group for g in (p.get("item_groups") or [])]
+    if item_groups:
+        item_filters["item_group"] = ["in", item_groups]
+    items = frappe.get_all(
+        "Item",
+        filters=item_filters,
+        fields=["name as item_code", "item_name", "stock_uom as uom", "item_group", "image"],
+        order_by="item_name asc",
+    )
+    groups = _item_groups({i.item_group for i in items if i.item_group})
+
+    prices = {}
+    if p.selling_price_list:
+        for r in frappe.get_all(
+            "Item Price",
+            filters={"price_list": p.selling_price_list, "selling": 1, "customer": ["is", "not set"]},
+            fields=["item_code", "price_list_rate"],
+        ):
+            prices[r.item_code] = flt(r.price_list_rate)
+
+    barcodes = {
+        r.barcode: r.parent
+        for r in frappe.get_all("Item Barcode", filters={"parenttype": "Item"}, fields=["parent", "barcode"])
+    }
+    bin_qty = {
+        r.item_code: flt(r.actual_qty)
+        for r in frappe.get_all("Bin", filters={"warehouse": p.warehouse}, fields=["item_code", "actual_qty"])
+    }
+
+    open_invoices = []
+    if names:
+        open_invoices = frappe.get_all(
+            "Sales Invoice",
+            filters={"docstatus": 1, "company": company, "outstanding_amount": [">", 0], "customer": ["in", names]},
+            fields=["name", "customer", "posting_date", "due_date", "outstanding_amount"],
+            order_by="posting_date asc",
+        )
+        for r in open_invoices:
+            r["posting_date"] = cstr(r.posting_date)
+            r["due_date"] = cstr(r.due_date)
+
+    shift = _open_shift(p)
+    return {
+        "user": frappe.session.user,
+        "server_time": cstr(now_datetime()),
+        "shift": _shift_payload(shift.name) if shift else None,
+        "profile": {
+            "name": p.name,
+            "company": company,
+            "warehouse": p.warehouse,
+            "price_list": p.selling_price_list,
+            "currency": p.currency or frappe.get_cached_value("Company", company, "default_currency"),
+            "taxes_and_charges": p.taxes_and_charges or "",
+            "taxes": _taxes(p),
+            "modes": _modes(p),
+        },
+        "customers": customers,
+        "items": items,
+        "item_groups": groups,
+        "prices": prices,
+        "barcodes": barcodes,
+        "bin": bin_qty,
+        "open_invoices": open_invoices,
+    }
+
+
+@frappe.whitelist(methods=["POST"])
+def push(pos_profile, docs):
+    """Create queued documents in order. Each succeeds or fails on its own;
+    processing stops at the first failure so payments never get ahead of the
+    invoices they settle. Safe to retry: van_sales_id makes it idempotent.
+
+    docs: [{kind: invoice|payment|reload, localId, ...}]
+    returns: [{localId, status: synced|error|skipped, name?, error?, grand_total?}]
+    """
+    p = _profile(pos_profile)
+    if isinstance(docs, str):
+        docs = json.loads(docs)
+
+    handlers = {"invoice": _make_invoice, "payment": _make_payment, "reload": _make_reload}
+    results, stopped = [], False
+    for d in docs or []:
+        local_id = d.get("localId")
+        if stopped:
+            results.append({"localId": local_id, "status": "skipped"})
+            continue
+        try:
+            if not local_id or d.get("kind") not in handlers:
+                frappe.throw(_("Invalid document"))
+            frappe.db.savepoint("van_sales_push")
+            out = handlers[d["kind"]](p, d)
+            frappe.db.commit()
+            results.append({"localId": local_id, "status": "synced", **out})
+        except Exception as e:
+            frappe.db.rollback(save_point="van_sales_push")
+            frappe.clear_messages()
+            results.append({"localId": local_id, "status": "error", "error": _error_text(e)})
+            frappe.log_error(title=f"Van Sales push failed: {d.get('kind')} {local_id}")
+            stopped = True
+    return results
+
+
+# ----------------------------------------------------------------- shifts (POS Opening / Closing Entry)
+def _open_shift(p, user=None):
+    """The user's open POS Opening Entry for this profile, if any."""
+    return frappe.db.get_value(
+        "POS Opening Entry",
+        {"pos_profile": p.name, "user": user or frappe.session.user, "docstatus": 1, "status": "Open"},
+        ["name", "period_start_date"],
+        as_dict=True,
+        order_by="period_start_date desc",
+    )
+
+
+def _shift_payload(name):
+    op = frappe.get_doc("POS Opening Entry", name)
+    return {
+        "name": op.name,
+        "start": cstr(op.period_start_date),
+        "status": op.status,
+        "opening": [{"mode": b.mode_of_payment, "amount": flt(b.opening_amount)} for b in op.balance_details],
+    }
+
+
+def _shift_for(p, d):
+    """Shift to link a pushed document to. Documents made offline keep the shift
+    they were made in, even if it has been closed since."""
+    name = d.get("shift")
+    if name:
+        owner = frappe.db.get_value("POS Opening Entry", {"name": name, "docstatus": 1}, "user")
+        if owner and (owner == frappe.session.user or _is_admin()):
+            return name
+    current = _open_shift(p)
+    if not current:
+        frappe.throw(_("Open a shift (POS Opening Entry) before selling."))
+    return current.name
+
+
+def _summary(op):
+    invoices = frappe.get_all(
+        "Sales Invoice",
+        filters={"van_pos_opening_entry": op.name, "docstatus": 1},
+        fields=["name", "grand_total", "net_total", "total_qty", "is_return"],
+    )
+    payments = frappe.get_all(
+        "Payment Entry",
+        filters={"van_pos_opening_entry": op.name, "docstatus": 1, "payment_type": "Receive"},
+        fields=["mode_of_payment", "paid_amount"],
+    )
+    received = {}
+    for pe in payments:
+        received[pe.mode_of_payment] = received.get(pe.mode_of_payment, 0) + flt(pe.paid_amount)
+    modes = []
+    seen = set()
+    for b in op.balance_details:
+        seen.add(b.mode_of_payment)
+        r = received.get(b.mode_of_payment, 0)
+        modes.append({"mode": b.mode_of_payment, "opening": flt(b.opening_amount), "received": r, "expected": flt(b.opening_amount) + r})
+    for mode, r in received.items():
+        if mode not in seen:
+            modes.append({"mode": mode, "opening": 0, "received": r, "expected": r})
+    sales = sum(flt(i.grand_total) for i in invoices)
+    return {
+        "shift": op.name,
+        "start": cstr(op.period_start_date),
+        "invoice_count": len(invoices),
+        "sales_total": sales,
+        "net_total": sum(flt(i.net_total) for i in invoices),
+        "total_qty": sum(flt(i.total_qty) for i in invoices),
+        "collected_total": sum(received.values()),
+        "credit_total": max(sales - sum(received.values()), 0),
+        "modes": modes,
+    }
+
+
+def _own_open_shift(p, opening_entry):
+    op = frappe.get_doc("POS Opening Entry", opening_entry)
+    if op.docstatus != 1 or op.status != "Open":
+        frappe.throw(_("Shift {0} is not open").format(op.name))
+    if op.pos_profile != p.name or (op.user != frappe.session.user and not _is_admin()):
+        frappe.throw(_("Shift {0} belongs to another user or van").format(op.name), frappe.PermissionError)
+    return op
+
+
+@frappe.whitelist()
+def current_shift(pos_profile):
+    p = _profile(pos_profile)
+    s = _open_shift(p)
+    return _shift_payload(s.name) if s else None
+
+
+@frappe.whitelist(methods=["POST"])
+def open_shift(pos_profile, balances=None):
+    """Create + submit a POS Opening Entry for the signed-in user.
+    balances: [{mode, amount}] opening cash/float per payment mode."""
+    p = _profile(pos_profile)
+    existing = _open_shift(p)
+    if existing:
+        return _shift_payload(existing.name)
+    if isinstance(balances, str):
+        balances = json.loads(balances)
+    op = frappe.new_doc("POS Opening Entry")
+    op.update({
+        "company": p.company,
+        "pos_profile": p.name,
+        "user": frappe.session.user,
+        "period_start_date": now_datetime(),
+        "posting_date": nowdate(),
+    })
+    given = {b.get("mode"): flt(b.get("amount")) for b in (balances or [])}
+    for row in p.get("payments") or []:
+        op.append("balance_details", {"mode_of_payment": row.mode_of_payment, "opening_amount": given.get(row.mode_of_payment, 0)})
+    op.flags.ignore_permissions = True
+    op.insert()
+    op.submit()
+    frappe.db.commit()
+    return _shift_payload(op.name)
+
+
+@frappe.whitelist()
+def shift_summary(pos_profile, opening_entry):
+    p = _profile(pos_profile)
+    return _summary(_own_open_shift(p, opening_entry))
+
+
+@frappe.whitelist(methods=["POST"])
+def close_shift(pos_profile, opening_entry, closing=None):
+    """Create a POS Closing Entry for the shift with the counted amounts.
+    closing: [{mode, amount}] counted per payment mode.
+    Submits it (which closes the Opening Entry); if ERPNext refuses the
+    submit, the entry is kept as a draft for the accounts team."""
+    p = _profile(pos_profile)
+    op = _own_open_shift(p, opening_entry)
+    if isinstance(closing, str):
+        closing = json.loads(closing)
+    counted = {c.get("mode"): flt(c.get("amount")) for c in (closing or [])}
+    s = _summary(op)
+
+    ce = frappe.new_doc("POS Closing Entry")
+    ce.update({
+        "pos_opening_entry": op.name,
+        "company": op.company,
+        "pos_profile": op.pos_profile,
+        "user": op.user,
+        "period_start_date": op.period_start_date,
+        "period_end_date": now_datetime(),
+        "posting_date": nowdate(),
+        "posting_time": nowtime(),
+        "grand_total": s["sales_total"],
+        "net_total": s["net_total"],
+        "total_quantity": s["total_qty"],
+    })
+    for m in s["modes"]:
+        closing_amount = counted.get(m["mode"], m["expected"])
+        ce.append("payment_reconciliation", {
+            "mode_of_payment": m["mode"],
+            "opening_amount": m["opening"],
+            "expected_amount": m["expected"],
+            "closing_amount": closing_amount,
+            "difference": closing_amount - m["expected"],
+        })
+    ce.flags.ignore_permissions = True
+    ce.insert()
+    frappe.db.commit()
+
+    status, error = "Submitted", None
+    try:
+        frappe.db.savepoint("van_close")
+        ce.reload()
+        ce.flags.ignore_permissions = True
+        ce.submit()
+        frappe.db.commit()
+    except Exception as e:
+        frappe.db.rollback(save_point="van_close")
+        frappe.clear_messages()
+        frappe.log_error(title=f"Van Sales close shift {op.name}")
+        status, error = "Draft", _error_text(e)
+    return {"closing_entry": ce.name, "status": status, "error": error, "summary": s}
+
+
+# ----------------------------------------------------------------- document builders
+def _make_invoice(p, d):
+    found = _existing("Sales Invoice", d["localId"])
+    if found:
+        return {"name": found.name, "grand_total": flt(frappe.db.get_value("Sales Invoice", found.name, "grand_total"))}
+    if not d.get("lines"):
+        frappe.throw(_("Invoice has no items"))
+
+    si = frappe.new_doc("Sales Invoice")
+    si.update({
+        "customer": d["customer"],
+        "company": p.company,
+        "posting_date": getdate(d.get("date")),
+        "set_posting_time": 1,
+        "update_stock": 1,
+        "set_warehouse": p.warehouse,
+        "selling_price_list": p.selling_price_list,
+        "currency": p.currency,
+        "disable_rounded_total": 1,
+        "cost_center": p.cost_center,
+        "van_sales_id": d["localId"],
+        "van_pos_opening_entry": _shift_for(p, d),
+        "remarks": _("Van sales app · {0}").format(p.name),
+    })
+    for line in d["lines"]:
+        si.append("items", {
+            "item_code": line["item_code"],
+            "qty": flt(line["qty"]),
+            "rate": flt(line["rate"]),
+            "warehouse": p.warehouse,
+            "cost_center": p.cost_center,
+        })
+    if p.taxes_and_charges:
+        si.taxes_and_charges = p.taxes_and_charges
+        for t in get_taxes_and_charges("Sales Taxes and Charges Template", p.taxes_and_charges) or []:
+            si.append("taxes", t)
+    si.flags.ignore_permissions = True
+    si.insert()
+    si.submit()
+    return {"name": si.name, "grand_total": flt(si.grand_total)}
+
+
+def _make_payment(p, d):
+    found = _existing("Payment Entry", d["localId"])
+    if found:
+        return {"name": found.name}
+    amount = flt(d.get("amount"))
+    if amount <= 0:
+        frappe.throw(_("Payment amount must be positive"))
+    paid_to = frappe.db.get_value(
+        "Mode of Payment Account",
+        {"parent": d.get("mode"), "parenttype": "Mode of Payment", "company": p.company},
+        "default_account",
+    )
+    if not paid_to:
+        frappe.throw(_("Mode of Payment {0} has no default account for {1}").format(d.get("mode"), p.company))
+
+    pe = frappe.new_doc("Payment Entry")
+    posting_date = getdate(d.get("date"))
+    pe.update({
+        "payment_type": "Receive",
+        "company": p.company,
+        "posting_date": posting_date,
+        "mode_of_payment": d.get("mode"),
+        "party_type": "Customer",
+        "party": d["customer"],
+        "paid_from": get_party_account("Customer", d["customer"], p.company),
+        "paid_to": paid_to,
+        "paid_amount": amount,
+        "received_amount": amount,
+        "source_exchange_rate": 1,
+        "target_exchange_rate": 1,
+        "reference_no": d.get("reference_no") or d["localId"][:8],
+        "reference_date": posting_date,
+        "cost_center": p.cost_center,
+        "van_sales_id": d["localId"],
+        "van_pos_opening_entry": _shift_for(p, d),
+        "custom_remarks": 1,
+        "remarks": _("Van sales app · {0}").format(p.name),
+    })
+
+    for a in d.get("allocations") or []:
+        ref = cstr(a.get("ref"))
+        if ref.startswith("local:"):
+            ref = frappe.db.get_value("Sales Invoice", {"van_sales_id": ref[6:], "docstatus": 1}, "name")
+            if not ref:
+                frappe.throw(_("The invoice this payment settles has not synced yet"))
+        inv = frappe.db.get_value("Sales Invoice", ref, ["customer", "outstanding_amount", "docstatus"], as_dict=True)
+        if not inv or inv.docstatus != 1 or inv.customer != d["customer"]:
+            frappe.throw(_("Invoice {0} is not an open invoice of {1}").format(ref, d["customer"]))
+        allocated = min(flt(a.get("amount")), flt(inv.outstanding_amount))
+        if allocated > 0:
+            pe.append("references", {
+                "reference_doctype": "Sales Invoice",
+                "reference_name": ref,
+                "allocated_amount": allocated,
+            })
+    # anything not allocated stays on the customer as an advance
+    pe.flags.ignore_permissions = True
+    pe.setup_party_account_field()
+    pe.set_missing_values()
+    pe.insert()
+    pe.submit()
+    return {"name": pe.name}
+
+
+def _make_reload(p, d):
+    found = _existing("Material Request", d["localId"])
+    if found:
+        return {"name": found.name}
+    schedule = add_days(getdate(d.get("date")), 1)
+    mr = frappe.new_doc("Material Request")
+    mr.update({
+        "material_request_type": "Material Transfer",
+        "company": p.company,
+        "transaction_date": getdate(d.get("date")),
+        "schedule_date": schedule,
+        "set_warehouse": p.warehouse,
+        "van_sales_id": d["localId"],
+    })
+    for line in d.get("lines") or []:
+        if flt(line.get("qty")) > 0:
+            mr.append("items", {
+                "item_code": line["item_code"],
+                "qty": flt(line["qty"]),
+                "schedule_date": schedule,
+                "warehouse": p.warehouse,
+            })
+    if not mr.get("items"):
+        frappe.throw(_("Nothing to request"))
+    mr.flags.ignore_permissions = True
+    mr.insert()
+    mr.submit()
+    return {"name": mr.name}
