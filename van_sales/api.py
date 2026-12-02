@@ -279,6 +279,10 @@ def bootstrap(pos_profile, territory=None):
             "warehouse": p.warehouse,
             "price_list": p.selling_price_list,
             "currency": p.currency or frappe.get_cached_value("Company", company, "default_currency"),
+            # for the printed receipt
+            "company_tax_id": frappe.get_cached_value("Company", company, "tax_id") or "",
+            "company_phone": frappe.get_cached_value("Company", company, "phone_no") or "",
+            "receipt_footer": cstr(p.get("van_receipt_footer")) or "",
             "taxes_and_charges": p.taxes_and_charges or "",
             "taxes": _taxes(p),
             "modes": _modes(p),

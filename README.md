@@ -20,6 +20,7 @@ The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
   - Invoices and payments are linked to the shift through the custom field `van_pos_opening_entry`.
 - **Custom field** `van_sales_id` (unique) on Sales Invoice, Payment Entry and Material Request. A retried sync finds the existing document, so nothing is created twice.
 - **Role** `Van Sales User`.
+- **Receipt:** the bootstrap call sends the company VAT number and phone, and the custom field **POS Profile › Van Receipt Footer**, for the printed receipt.
 
 ## Security
 - The user needs the **Van Sales User** role (or System Manager).

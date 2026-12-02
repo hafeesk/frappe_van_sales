@@ -35,5 +35,14 @@ def setup():
     }
     create_custom_fields({dt: [dict(shift)] for dt in ("Sales Invoice", "Payment Entry")}, update=True)
 
+    # footer printed at the bottom of van receipts (e.g. return policy, thank-you line, Arabic text)
+    create_custom_fields({"POS Profile": [{
+        "fieldname": "van_receipt_footer",
+        "label": "Van Receipt Footer",
+        "fieldtype": "Small Text",
+        "insert_after": "print_format",
+        "description": "Printed at the bottom of receipts from the Van Sales app.",
+    }]}, update=True)
+
     if not frappe.db.exists("Role", ROLE):
         frappe.get_doc({"doctype": "Role", "role_name": ROLE, "desk_access": 0}).insert(ignore_permissions=True)
