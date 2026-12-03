@@ -333,6 +333,66 @@ def push(pos_profile, docs):
     return results
 
 
+# ----------------------------------------------------------------- invoice changes (ERPNext -> app)
+INVOICE_FIELDS = [
+    "name", "customer", "customer_name", "posting_date", "posting_time", "due_date",
+    "net_total", "total_taxes_and_charges", "grand_total", "outstanding_amount",
+    "docstatus", "status", "is_return", "return_against", "amended_from",
+    "van_sales_id", "van_pos_opening_entry", "owner", "modified",
+]
+
+
+def _route_customer_names(p, territory=None):
+    filters = {"disabled": 0}
+    if territory:
+        filters["territory"] = territory
+    groups = [g.customer_group for g in (p.get("customer_groups") or [])]
+    if groups:
+        filters["customer_group"] = ["in", groups]
+    return frappe.get_all("Customer", filters=filters, pluck="name")
+
+
+@frappe.whitelist()
+def changes(pos_profile, since=None, territory=None, days=30):
+    """Sales Invoices created or changed in ERPNext since `since` (a server
+    datetime returned as `cursor` by the previous call). Covers invoices made
+    by the app (van_sales_id) and invoices made in ERPNext for the route's
+    customers, including cancellations (docstatus 2), amendments and returns.
+    First call (no `since`): the last `days` days."""
+    p = _profile(pos_profile)
+    cursor = cstr(now_datetime())  # taken before the query so nothing slips between calls
+    since = since or cstr(add_days(now_datetime(), -int(days)))
+    customers = _route_customer_names(p, territory)
+
+    or_filters = [["owner", "=", frappe.session.user]]
+    if customers:
+        or_filters.append(["customer", "in", customers])
+    invoices = frappe.get_all(
+        "Sales Invoice",
+        filters=[["company", "=", p.company], ["docstatus", "in", [1, 2]], ["modified", ">", since]],
+        or_filters=or_filters,
+        fields=INVOICE_FIELDS,
+        order_by="modified asc",
+        limit_page_length=1000,
+    )
+    names = [i.name for i in invoices]
+    items = {}
+    if names:
+        for r in frappe.get_all(
+            "Sales Invoice Item",
+            filters={"parenttype": "Sales Invoice", "parent": ["in", names]},
+            fields=["parent", "item_code", "item_name", "qty", "rate", "amount"],
+            order_by="idx asc",
+        ):
+            items.setdefault(r.parent, []).append({k: r[k] for k in ("item_code", "item_name", "qty", "rate", "amount")})
+    for i in invoices:
+        for k in ("posting_date", "due_date", "posting_time", "modified"):
+            i[k] = cstr(i.get(k))
+        i["source"] = "van" if i.get("van_sales_id") else "erpnext"
+        i["items"] = items.get(i.name, [])
+    return {"cursor": cursor, "invoices": invoices, "more": len(invoices) >= 1000}
+
+
 # ----------------------------------------------------------------- shifts (POS Opening / Closing Entry)
 def _open_shift(p, user=None):
     """The user's open POS Opening Entry for this profile, if any."""
