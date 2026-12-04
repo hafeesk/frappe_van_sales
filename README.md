@@ -8,6 +8,7 @@ The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
   - `ping(pos_profile)`: checks the login and POS Profile access.
   - `bootstrap(pos_profile, territory=None)`: one call that returns item images, item groups (each with its own image or its nearest parent group's image), the profile (warehouse, price list, taxes, payment modes and their accounts), customers with credit limits, items, prices, barcodes, van `Bin` quantities and open invoices.
   - `changes(pos_profile, since, territory)`: Sales Invoices created or changed in ERPNext since the last call, with their items. It covers invoices made by the app and invoices made in ERPNext for the route's customers, including cancellations, amendments and returns. Each call returns a `cursor` to pass as `since` next time.
+  - `item_stock(pos_profile, item_code)`: live stock of one item in every warehouse of the company, with the van warehouse flagged.
   - `file(url)`: streams an Item or Item Group image (public or private) to the app with token auth.
   - `push(pos_profile, docs)` (POST): creates the queued documents in order and returns a result for each one.
     - Sales Invoice: submitted, with update stock from the van warehouse and the profile's tax template.

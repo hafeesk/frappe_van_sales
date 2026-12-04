@@ -393,6 +393,41 @@ def changes(pos_profile, since=None, territory=None, days=30):
     return {"cursor": cursor, "invoices": invoices, "more": len(invoices) >= 1000}
 
 
+# ----------------------------------------------------------------- item stock lookup
+@frappe.whitelist()
+def item_stock(pos_profile, item_code):
+    """Live stock of one item in every (non-group) warehouse of the profile's
+    company, van warehouse flagged, highest stock first."""
+    p = _profile(pos_profile)
+    if not frappe.db.exists("Item", item_code):
+        frappe.throw(_("Item {0} not found").format(item_code))
+    warehouses = set(frappe.get_all("Warehouse", filters={"company": p.company, "is_group": 0, "disabled": 0}, pluck="name"))
+    rows = frappe.get_all(
+        "Bin",
+        filters={"item_code": item_code},
+        fields=["warehouse", "actual_qty", "reserved_qty", "projected_qty"],
+    )
+    out = [
+        {
+            "warehouse": r.warehouse,
+            "actual_qty": flt(r.actual_qty),
+            "reserved_qty": flt(r.reserved_qty),
+            "projected_qty": flt(r.projected_qty),
+            "is_van": r.warehouse == p.warehouse,
+        }
+        for r in rows
+        if r.warehouse in warehouses
+    ]
+    if not any(r["is_van"] for r in out):
+        out.append({"warehouse": p.warehouse, "actual_qty": 0, "reserved_qty": 0, "projected_qty": 0, "is_van": True})
+    out.sort(key=lambda r: (not r["is_van"], -r["actual_qty"]))
+    return {
+        "item_code": item_code,
+        "stock_uom": frappe.get_cached_value("Item", item_code, "stock_uom"),
+        "warehouses": out,
+    }
+
+
 # ----------------------------------------------------------------- shifts (POS Opening / Closing Entry)
 def _open_shift(p, user=None):
     """The user's open POS Opening Entry for this profile, if any."""
