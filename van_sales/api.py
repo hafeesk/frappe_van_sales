@@ -362,8 +362,11 @@ def changes(pos_profile, since=None, territory=None, days=30):
     p = _profile(pos_profile)
     cursor = cstr(now_datetime())  # taken before the query so nothing slips between calls
     since = since or cstr(add_days(now_datetime(), -int(days)))
-    customers = _route_customer_names(p, territory)
+    invoices = _invoice_changes(p, since, _route_customer_names(p, territory))
+    return {"cursor": cursor, "invoices": invoices, "more": len(invoices) >= 1000}
 
+
+def _invoice_changes(p, since, customers):
     or_filters = [["owner", "=", frappe.session.user]]
     if customers:
         or_filters.append(["customer", "in", customers])
@@ -390,7 +393,65 @@ def changes(pos_profile, since=None, territory=None, days=30):
             i[k] = cstr(i.get(k))
         i["source"] = "van" if i.get("van_sales_id") else "erpnext"
         i["items"] = items.get(i.name, [])
-    return {"cursor": cursor, "invoices": invoices, "more": len(invoices) >= 1000}
+    return invoices
+
+
+@frappe.whitelist()
+def delta(pos_profile, since, territory=None):
+    """Live sync: everything that changed in ERPNext since `since` (the cursor
+    from the previous call) - invoices, van stock, prices, customers, items
+    and the user's shift. Small enough to call every few seconds."""
+    p = _profile(pos_profile)
+    cursor = cstr(now_datetime())
+    since = cstr(since)
+    customers = _route_customer_names(p, territory)
+
+    bins = frappe.get_all(
+        "Bin",
+        filters=[["warehouse", "=", p.warehouse], ["modified", ">", since]],
+        fields=["item_code", "actual_qty"],
+    )
+    prices = []
+    if p.selling_price_list:
+        prices = frappe.get_all(
+            "Item Price",
+            filters=[["price_list", "=", p.selling_price_list], ["selling", "=", 1], ["customer", "is", "not set"], ["modified", ">", since]],
+            fields=["item_code", "price_list_rate"],
+        )
+    items = frappe.get_all(
+        "Item",
+        filters=[["modified", ">", since]],
+        fields=["name as item_code", "item_name", "stock_uom as uom", "item_group", "image", "disabled", "is_sales_item", "has_variants"],
+    )
+    changed_customers = []
+    if customers:
+        changed_customers = frappe.get_all(
+            "Customer",
+            filters=[["name", "in", customers], ["modified", ">", since]],
+            fields=["name", "customer_name", "mobile_no", "territory", "customer_group"],
+        )
+        limits = {
+            r.parent: flt(r.credit_limit)
+            for r in frappe.get_all(
+                "Customer Credit Limit",
+                filters={"parenttype": "Customer", "parent": ["in", [c.name for c in changed_customers] or [""]], "company": p.company},
+                fields=["parent", "credit_limit"],
+            )
+        }
+        for c in changed_customers:
+            c["credit_limit"] = limits.get(c.name, 0)
+
+    shift = _open_shift(p)
+    return {
+        "cursor": cursor,
+        "invoices": _invoice_changes(p, since, customers),
+        "bin": {b.item_code: flt(b.actual_qty) for b in bins},
+        "prices": {r.item_code: flt(r.price_list_rate) for r in prices},
+        "items": items,
+        "customers": changed_customers,
+        "route": customers,
+        "shift": _shift_payload(shift.name) if shift else None,
+    }
 
 
 # ----------------------------------------------------------------- item stock lookup
