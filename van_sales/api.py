@@ -316,6 +316,8 @@ def push(pos_profile, docs):
         "payment": _make_payment,
         "reload": _make_reload,
         "close_shift": _make_close_shift,
+        "visit": _make_visit,
+        "gps": _make_gps,
     }
     results, stopped = [], False
     for d in docs or []:
@@ -492,6 +494,84 @@ def item_stock(pos_profile, item_code):
         "item_code": item_code,
         "stock_uom": frappe.get_cached_value("Item", item_code, "stock_uom"),
         "warehouses": out,
+    }
+
+
+# ----------------------------------------------------------------- driver reports
+@frappe.whitelist()
+def my_report(pos_profile, period="today"):
+    """The signed-in driver's own numbers for today / week (last 7 days) /
+    month (this calendar month), compared with the period before."""
+    from frappe.utils import get_first_day, date_diff
+
+    p = _profile(pos_profile)
+    user = frappe.session.user
+    today = getdate(nowdate())
+    if period == "week":
+        start = add_days(today, -6)
+    elif period == "month":
+        start = get_first_day(today)
+    else:
+        start = today
+    days = date_diff(today, start) + 1
+    prev_start, prev_end = add_days(start, -days), add_days(start, -1)
+
+    def invoices(a, b):
+        return frappe.get_all(
+            "Sales Invoice",
+            filters={"owner": user, "company": p.company, "docstatus": 1, "is_return": 0, "posting_date": ["between", [a, b]]},
+            fields=["name", "customer", "posting_date", "grand_total", "outstanding_amount"],
+        )
+
+    inv = invoices(start, today)
+    prev_sold = sum(flt(i.grand_total) for i in invoices(prev_start, prev_end))
+    sold = sum(flt(i.grand_total) for i in inv)
+    by_day = {}
+    for i in inv:
+        k = cstr(i.posting_date)
+        by_day[k] = by_day.get(k, 0) + flt(i.grand_total)
+    collected = sum(
+        flt(r.paid_amount)
+        for r in frappe.get_all(
+            "Payment Entry",
+            filters={"owner": user, "company": p.company, "docstatus": 1, "payment_type": "Receive", "posting_date": ["between", [start, today]]},
+            fields=["paid_amount"],
+        )
+    )
+    visits = frappe.get_all(
+        "Van Visit",
+        filters={"user": user, "visited_at": ["between", [cstr(start) + " 00:00:00", cstr(today) + " 23:59:59"]]},
+        fields=["customer", "outcome"],
+    )
+    shops = {i.customer for i in inv} | {v.customer for v in visits if v.customer}
+
+    items = {}
+    names = [i.name for i in inv]
+    if names:
+        for r in frappe.get_all(
+            "Sales Invoice Item",
+            filters={"parenttype": "Sales Invoice", "parent": ["in", names]},
+            fields=["item_code", "item_name", "qty", "amount"],
+        ):
+            it = items.setdefault(r.item_code, {"item_code": r.item_code, "item_name": r.item_name, "qty": 0, "amount": 0})
+            it["qty"] += flt(r.qty)
+            it["amount"] += flt(r.amount)
+    best = sorted(items.values(), key=lambda x: -x["amount"])[:5]
+
+    return {
+        "period": period,
+        "from": cstr(start),
+        "to": cstr(today),
+        "sold": sold,
+        "sold_change": ((sold - prev_sold) / prev_sold * 100) if prev_sold else None,
+        "collected": collected,
+        "credit_given": sum(flt(i.outstanding_amount) for i in inv),
+        "invoices": len(inv),
+        "on_account": len([i for i in inv if flt(i.outstanding_amount) > 0]),
+        "shops_visited": len(shops),
+        "no_sale_visits": len([v for v in visits if v.outcome == "No sale"]),
+        "by_day": [{"date": cstr(add_days(start, n)), "amount": by_day.get(cstr(add_days(start, n)), 0)} for n in range(days)],
+        "best_sellers": best,
     }
 
 
@@ -834,6 +914,74 @@ def _make_close_shift(p, d):
         frappe.throw(_("Shift {0} is already closed").format(op.name))
     res = _close(p, op, d.get("counted") or [], local_id=d["localId"], end=get_datetime(d.get("end")) if d.get("end") else None)
     return {"name": res["closing_entry"], "closing_status": res["status"]}
+
+
+def _resolve_ref(kind, ref):
+    """'local:<id>' made on the phone -> (doctype, name) in ERPNext."""
+    ref = cstr(ref)
+    doctype = {"invoice": "Sales Invoice", "payment": "Payment Entry"}.get(kind)
+    if not doctype or not ref:
+        return None, None
+    if ref.startswith("local:"):
+        ref = frappe.db.get_value(doctype, {"van_sales_id": ref[6:]}, "name")
+    return (doctype, ref) if ref else (None, None)
+
+
+def _shift_name(ref):
+    ref = cstr(ref)
+    if ref.startswith("local:"):
+        return frappe.db.get_value("POS Opening Entry", {"van_sales_id": ref[6:]}, "name")
+    return ref if ref and frappe.db.exists("POS Opening Entry", ref) else None
+
+
+def _make_visit(p, d):
+    """A customer visit (sale, payment or no-sale) with where it happened."""
+    found = frappe.db.get_value("Van Visit", {"van_sales_id": d["localId"]}, "name")
+    if found:
+        return {"name": found}
+    ref_doctype, ref_name = _resolve_ref(d.get("ref_kind"), d.get("ref"))
+    v = frappe.get_doc({
+        "doctype": "Van Visit",
+        "customer": d.get("customer"),
+        "outcome": d.get("outcome") or "Sale",
+        "reason": d.get("reason"),
+        "amount": flt(d.get("amount")),
+        "visited_at": get_datetime(d.get("visited_at")) if d.get("visited_at") else now_datetime(),
+        "user": frappe.session.user,
+        "pos_profile": p.name,
+        "shift": _shift_name(d.get("shift")),
+        "reference_doctype": ref_doctype,
+        "reference_name": ref_name,
+        "latitude": d.get("lat"),
+        "longitude": d.get("lng"),
+        "accuracy": d.get("acc"),
+        "van_sales_id": d["localId"],
+    })
+    v.flags.ignore_permissions = True
+    v.insert()
+    return {"name": v.name}
+
+
+def _make_gps(p, d):
+    """A batch of route points recorded during the shift."""
+    batch = d["localId"]
+    if frappe.db.exists("Van GPS Point", {"batch": batch}):
+        return {"name": batch}
+    shift = _shift_name(d.get("shift"))
+    for pt in d.get("points") or []:
+        frappe.get_doc({
+            "doctype": "Van GPS Point",
+            "recorded_at": get_datetime(pt.get("t")),
+            "user": frappe.session.user,
+            "pos_profile": p.name,
+            "shift": shift,
+            "latitude": pt.get("lat"),
+            "longitude": pt.get("lng"),
+            "accuracy": pt.get("acc"),
+            "speed": pt.get("spd"),
+            "batch": batch,
+        }).insert(ignore_permissions=True)
+    return {"name": batch}
 
 
 def _make_reload(p, d):

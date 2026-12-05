@@ -9,6 +9,7 @@ The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
   - `bootstrap(pos_profile, territory=None)`: one call that returns item images, item groups (each with its own image or its nearest parent group's image), the profile (warehouse, price list, taxes, payment modes and their accounts), customers with credit limits, items, prices, barcodes, van `Bin` quantities and open invoices.
   - `changes(pos_profile, since, territory)`: Sales Invoices created or changed in ERPNext since the last call, with their items. It covers invoices made by the app and invoices made in ERPNext for the route's customers, including cancellations, amendments and returns. Each call returns a `cursor` to pass as `since` next time.
   - `delta(pos_profile, since, territory)`: live sync. Returns everything changed since the last call: invoices, van stock (Bin), prices, items, the route's customers (with credit limits) and the user's open shift. The app calls it every 20 seconds while it is open.
+  - `my_report(pos_profile, period)`: the driver's own report for today, the last 7 days or this month. Includes sold (with % change against the previous period), collected, credit given, shops visited, no-sale visits, sales by day and best sellers.
   - `item_stock(pos_profile, item_code)`: live stock of one item in every warehouse of the company, with the van warehouse flagged.
   - `file(url)`: streams an Item or Item Group image (public or private) to the app with token auth.
   - `push(pos_profile, docs)` (POST): creates the queued documents in order and returns a result for each one.
@@ -24,6 +25,10 @@ The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
   - **Offline shifts:** a shift opened or closed without signal is queued on the phone. It arrives through `push` as `open_shift` or `close_shift` and creates the POS Opening Entry or POS Closing Entry, with the phone's start and end times. A `van_sales_id` field on both doctypes prevents duplicates. Invoices made in an offline shift are linked to it automatically.
 - **Custom field** `van_sales_id` (unique) on Sales Invoice, Payment Entry and Material Request. A retried sync finds the existing document, so nothing is created twice.
 - **Role** `Van Sales User`.
+- **DocTypes:**
+  - **Van Visit:** every sale, payment and no-sale visit, with its outcome, reason, amount, link to the invoice or payment, and GPS location.
+  - **Van GPS Point:** the route recorded during each shift, a point every couple of minutes.
+  - Both are filterable by user, van and shift, so managers can build reports or maps from them.
 - **Receipt:** the bootstrap call sends the company VAT number and phone, and the custom field **POS Profile › Van Receipt Footer**, for the printed receipt.
 
 ## Security

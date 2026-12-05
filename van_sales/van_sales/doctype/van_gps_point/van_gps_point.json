@@ -1,0 +1,123 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-12-05 10:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "recorded_at",
+  "user",
+  "pos_profile",
+  "shift",
+  "latitude",
+  "longitude",
+  "accuracy",
+  "speed",
+  "batch"
+ ],
+ "fields": [
+  {
+   "fieldname": "recorded_at",
+   "label": "Recorded at",
+   "fieldtype": "Datetime",
+   "search_index": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "user",
+   "label": "User",
+   "fieldtype": "Link",
+   "options": "User",
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "pos_profile",
+   "label": "POS Profile (van)",
+   "fieldtype": "Link",
+   "options": "POS Profile",
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "shift",
+   "label": "Shift",
+   "fieldtype": "Link",
+   "options": "POS Opening Entry",
+   "search_index": 1
+  },
+  {
+   "fieldname": "latitude",
+   "label": "Latitude",
+   "fieldtype": "Float",
+   "precision": "7",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "longitude",
+   "label": "Longitude",
+   "fieldtype": "Float",
+   "precision": "7",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "accuracy",
+   "label": "Accuracy (m)",
+   "fieldtype": "Float",
+   "precision": "1"
+  },
+  {
+   "fieldname": "speed",
+   "label": "Speed (m/s)",
+   "fieldtype": "Float",
+   "precision": "1"
+  },
+  {
+   "fieldname": "batch",
+   "label": "Batch",
+   "fieldtype": "Data",
+   "search_index": 1,
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-05 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Van Sales",
+ "name": "Van GPS Point",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "role": "Sales Manager"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "Van Sales User",
+   "if_owner": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}
