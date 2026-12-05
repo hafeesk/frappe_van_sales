@@ -15,7 +15,7 @@ import frappe
 from frappe import _
 from frappe.core.doctype.user.user import User
 from frappe.rate_limiter import rate_limit
-from frappe.utils import cstr, flt, getdate, add_days, now_datetime, nowdate, nowtime, strip_html
+from frappe.utils import cstr, flt, get_datetime, getdate, add_days, now_datetime, nowdate, nowtime, strip_html
 
 from erpnext.accounts.party import get_party_account
 from erpnext.controllers.accounts_controller import get_taxes_and_charges
@@ -310,7 +310,13 @@ def push(pos_profile, docs):
     if isinstance(docs, str):
         docs = json.loads(docs)
 
-    handlers = {"invoice": _make_invoice, "payment": _make_payment, "reload": _make_reload}
+    handlers = {
+        "open_shift": _make_open_shift,
+        "invoice": _make_invoice,
+        "payment": _make_payment,
+        "reload": _make_reload,
+        "close_shift": _make_close_shift,
+    }
     results, stopped = [], False
     for d in docs or []:
         local_id = d.get("localId")
@@ -515,6 +521,9 @@ def _shift_for(p, d):
     """Shift to link a pushed document to. Documents made offline keep the shift
     they were made in, even if it has been closed since."""
     name = d.get("shift")
+    if name and str(name).startswith("local:"):
+        # shift opened offline: find the POS Opening Entry made from it
+        name = frappe.db.get_value("POS Opening Entry", {"van_sales_id": str(name)[6:], "docstatus": 1}, "name")
     if name:
         owner = frappe.db.get_value("POS Opening Entry", {"name": name, "docstatus": 1}, "user")
         if owner and (owner == frappe.session.user or _is_admin()):
@@ -622,6 +631,10 @@ def close_shift(pos_profile, opening_entry, closing=None):
     op = _own_open_shift(p, opening_entry)
     if isinstance(closing, str):
         closing = json.loads(closing)
+    return _close(p, op, closing)
+
+
+def _close(p, op, closing, local_id=None, end=None):
     counted = {c.get("mode"): flt(c.get("amount")) for c in (closing or [])}
     s = _summary(op)
 
@@ -632,12 +645,13 @@ def close_shift(pos_profile, opening_entry, closing=None):
         "pos_profile": op.pos_profile,
         "user": op.user,
         "period_start_date": op.period_start_date,
-        "period_end_date": now_datetime(),
-        "posting_date": nowdate(),
+        "period_end_date": end or now_datetime(),
+        "posting_date": getdate(end) if end else nowdate(),
         "posting_time": nowtime(),
         "grand_total": s["sales_total"],
         "net_total": s["net_total"],
         "total_quantity": s["total_qty"],
+        "van_sales_id": local_id,
     })
     for m in s["modes"]:
         closing_amount = counted.get(m["mode"], m["expected"])
@@ -771,6 +785,55 @@ def _make_payment(p, d):
     pe.insert()
     pe.submit()
     return {"name": pe.name}
+
+
+def _make_open_shift(p, d):
+    """Shift opened while offline -> POS Opening Entry (or the one already open)."""
+    found = frappe.db.get_value("POS Opening Entry", {"van_sales_id": d["localId"], "docstatus": 1}, "name")
+    if found:
+        return {"name": found}
+    existing = _open_shift(p)
+    if existing:
+        return {"name": existing.name, "note": "A shift was already open"}
+    start = get_datetime(d.get("start")) if d.get("start") else now_datetime()
+    op = frappe.new_doc("POS Opening Entry")
+    op.update({
+        "company": p.company,
+        "pos_profile": p.name,
+        "user": frappe.session.user,
+        "period_start_date": start,
+        "posting_date": getdate(start),
+        "van_sales_id": d["localId"],
+    })
+    given = {b.get("mode"): flt(b.get("amount")) for b in (d.get("balances") or [])}
+    for row in p.get("payments") or []:
+        op.append("balance_details", {"mode_of_payment": row.mode_of_payment, "opening_amount": given.get(row.mode_of_payment, 0)})
+    op.flags.ignore_permissions = True
+    op.insert()
+    op.submit()
+    return {"name": op.name}
+
+
+def _make_close_shift(p, d):
+    """Shift closed while offline -> POS Closing Entry with the counted amounts."""
+    found = frappe.db.get_value("POS Closing Entry", {"van_sales_id": d["localId"], "docstatus": ["!=", 2]}, "name")
+    if found:
+        return {"name": found}
+    ref = cstr(d.get("shift"))
+    if ref.startswith("local:"):
+        ref = frappe.db.get_value("POS Opening Entry", {"van_sales_id": ref[6:], "docstatus": 1}, "name")
+    if not ref or not frappe.db.exists("POS Opening Entry", ref):
+        frappe.throw(_("Shift to close was not found"))
+    op = frappe.get_doc("POS Opening Entry", ref)
+    if op.user != frappe.session.user and not _is_admin():
+        frappe.throw(_("Shift {0} belongs to another user").format(op.name), frappe.PermissionError)
+    if op.status != "Open":
+        closing = op.get("pos_closing_entry") or frappe.db.get_value("POS Closing Entry", {"pos_opening_entry": op.name, "docstatus": ["!=", 2]}, "name")
+        if closing:
+            return {"name": closing}
+        frappe.throw(_("Shift {0} is already closed").format(op.name))
+    res = _close(p, op, d.get("counted") or [], local_id=d["localId"], end=get_datetime(d.get("end")) if d.get("end") else None)
+    return {"name": res["closing_entry"], "closing_status": res["status"]}
 
 
 def _make_reload(p, d):

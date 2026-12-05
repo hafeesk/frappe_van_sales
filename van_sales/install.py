@@ -2,7 +2,7 @@ import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 ROLE = "Van Sales User"
-DOCTYPES = ("Sales Invoice", "Payment Entry", "Material Request")
+DOCTYPES = ("Sales Invoice", "Payment Entry", "Material Request", "POS Opening Entry", "POS Closing Entry")
 
 
 def setup():

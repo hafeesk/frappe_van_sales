@@ -21,6 +21,7 @@ The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
   - `shift_summary(pos_profile, opening_entry)`: totals for the shift's invoices and payments, with expected amounts per payment mode.
   - `close_shift(pos_profile, opening_entry, closing)` (POST): creates a POS Closing Entry with the counted amounts and submits it. If the submit is refused, it's kept as a draft and the reason is recorded in Error Log.
   - Invoices and payments are linked to the shift through the custom field `van_pos_opening_entry`.
+  - **Offline shifts:** a shift opened or closed without signal is queued on the phone. It arrives through `push` as `open_shift` or `close_shift` and creates the POS Opening Entry or POS Closing Entry, with the phone's start and end times. A `van_sales_id` field on both doctypes prevents duplicates. Invoices made in an offline shift are linked to it automatically.
 - **Custom field** `van_sales_id` (unique) on Sales Invoice, Payment Entry and Material Request. A retried sync finds the existing document, so nothing is created twice.
 - **Role** `Van Sales User`.
 - **Receipt:** the bootstrap call sends the company VAT number and phone, and the custom field **POS Profile › Van Receipt Footer**, for the printed receipt.
