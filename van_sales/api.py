@@ -210,7 +210,7 @@ def bootstrap(pos_profile, territory=None):
     customers = frappe.get_all(
         "Customer",
         filters=filters,
-        fields=["name", "customer_name", "mobile_no", "territory", "customer_group"],
+        fields=["name", "customer_name", "mobile_no", "territory", "customer_group", "tax_id"],
         order_by="customer_name asc",
     )
     names = [c.name for c in customers]
@@ -282,6 +282,7 @@ def bootstrap(pos_profile, territory=None):
             # for the printed receipt
             "company_tax_id": frappe.get_cached_value("Company", company, "tax_id") or "",
             "company_phone": frappe.get_cached_value("Company", company, "phone_no") or "",
+            "company_address": _company_address(company),
             "receipt_footer": cstr(p.get("van_receipt_footer")) or "",
             "taxes_and_charges": p.taxes_and_charges or "",
             "taxes": _taxes(p),
@@ -298,6 +299,19 @@ def bootstrap(pos_profile, territory=None):
         "open_invoices": open_invoices,
     }
 
+
+
+def _company_address(company):
+    """One short line for the receipt header, e.g. 'Mussafah - Shabiya 12, Abu Dhabi'."""
+    name = frappe.db.get_value(
+        "Dynamic Link",
+        {"link_doctype": "Company", "link_name": company, "parenttype": "Address"},
+        "parent",
+    )
+    if not name:
+        return ""
+    a = frappe.db.get_value("Address", name, ["address_line1", "address_line2", "city"], as_dict=True) or {}
+    return ", ".join(x for x in (a.get("address_line1"), a.get("address_line2"), a.get("city")) if x)
 
 @frappe.whitelist(methods=["POST"])
 def push(pos_profile, docs):
@@ -438,7 +452,7 @@ def delta(pos_profile, since, territory=None):
         changed_customers = frappe.get_all(
             "Customer",
             filters=[["name", "in", customers], ["modified", ">", since]],
-            fields=["name", "customer_name", "mobile_no", "territory", "customer_group"],
+            fields=["name", "customer_name", "mobile_no", "territory", "customer_group", "tax_id"],
         )
         limits = {
             r.parent: flt(r.credit_limit)
