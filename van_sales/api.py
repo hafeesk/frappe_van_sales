@@ -286,6 +286,8 @@ def bootstrap(pos_profile, territory=None):
             "taxes_and_charges": p.taxes_and_charges or "",
             "taxes": _taxes(p),
             "modes": _modes(p),
+            # POS Profile › "Allow User to Edit Rate": driver may type a different price
+            "allow_rate_change": 1 if p.get("allow_rate_change") else 0,
         },
         "customers": customers,
         "items": items,

@@ -30,6 +30,7 @@ The backend for the Van Sales Flutter app. It works with ERPNext v15 and v16.
   - **Van GPS Point:** the route recorded during each shift, a point every couple of minutes.
   - Both are filterable by user, van and shift, so managers can build reports or maps from them.
 - **Receipt:** the bootstrap call sends the company VAT number and phone, and the custom field **POS Profile › Van Receipt Footer**, for the printed receipt.
+- **Price change:** tick **POS Profile › Allow User to Edit Rate** to let drivers type a different price for an item in the app (quantity can always be typed).
 
 ## Security
 - The user needs the **Van Sales User** role (or System Manager).
