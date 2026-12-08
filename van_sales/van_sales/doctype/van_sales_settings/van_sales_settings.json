@@ -1,0 +1,117 @@
+{
+ "actions": [],
+ "creation": "2026-12-08 12:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "issingle": 1,
+ "field_order": [
+  "license_server",
+  "license_key",
+  "public_key",
+  "section_status",
+  "license_status",
+  "license_message",
+  "plan",
+  "column_break_1",
+  "expiry_date",
+  "devices",
+  "last_check",
+  "token"
+ ],
+ "fields": [
+  {
+   "fieldname": "license_server",
+   "label": "Licence server",
+   "fieldtype": "Data",
+   "description": "Given by your app provider, e.g. https://license.example.com"
+  },
+  {
+   "fieldname": "license_key",
+   "label": "Licence key",
+   "fieldtype": "Data"
+  },
+  {
+   "fieldname": "public_key",
+   "label": "Public key",
+   "fieldtype": "Small Text",
+   "description": "Given by your app provider."
+  },
+  {
+   "fieldname": "section_status",
+   "label": "Licence status",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "license_status",
+   "label": "Status",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "bold": 1
+  },
+  {
+   "fieldname": "license_message",
+   "label": "Message",
+   "fieldtype": "Small Text",
+   "read_only": 1
+  },
+  {
+   "fieldname": "plan",
+   "label": "Plan",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "expiry_date",
+   "label": "Valid until",
+   "fieldtype": "Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "devices",
+   "label": "Phones in use",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_check",
+   "label": "Last checked",
+   "fieldtype": "Datetime",
+   "read_only": 1
+  },
+  {
+   "fieldname": "token",
+   "label": "Token",
+   "fieldtype": "Long Text",
+   "read_only": 1,
+   "hidden": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-08 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Van Sales",
+ "name": "Van Sales Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

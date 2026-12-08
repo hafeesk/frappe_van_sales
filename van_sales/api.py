@@ -17,6 +17,7 @@ from frappe.core.doctype.user.user import User
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cstr, flt, get_datetime, getdate, add_days, now_datetime, nowdate, nowtime, strip_html
 
+from van_sales import license
 from erpnext.accounts.party import get_party_account
 from erpnext.controllers.accounts_controller import get_taxes_and_charges
 
@@ -195,9 +196,10 @@ def ping(pos_profile=None):
 
 
 @frappe.whitelist()
-def bootstrap(pos_profile, territory=None):
+def bootstrap(pos_profile, territory=None, device_id=None, app_version=None):
     """Everything the app caches offline, in one call."""
     p = _profile(pos_profile)
+    lic = license.check(device_id, frappe.session.user, app_version)
     company = p.company
 
     # customers (route = territory; also respects the profile's customer groups)
@@ -290,6 +292,8 @@ def bootstrap(pos_profile, territory=None):
             # POS Profile › "Allow User to Edit Rate": driver may type a different price
             "allow_rate_change": 1 if p.get("allow_rate_change") else 0,
         },
+        "license": lic,
+        "license": lic,
         "customers": customers,
         "items": items,
         "item_groups": groups,
@@ -314,7 +318,7 @@ def _company_address(company):
     return ", ".join(x for x in (a.get("address_line1"), a.get("address_line2"), a.get("city")) if x)
 
 @frappe.whitelist(methods=["POST"])
-def push(pos_profile, docs):
+def push(pos_profile, docs, device_id=None, app_version=None):
     """Create queued documents in order. Each succeeds or fails on its own;
     processing stops at the first failure so payments never get ahead of the
     invoices they settle. Safe to retry: van_sales_id makes it idempotent.
@@ -325,6 +329,7 @@ def push(pos_profile, docs):
     p = _profile(pos_profile)
     if isinstance(docs, str):
         docs = json.loads(docs)
+    lic = license.check(device_id, frappe.session.user, app_version)
 
     handlers = {
         "open_shift": _make_open_shift,
@@ -344,6 +349,8 @@ def push(pos_profile, docs):
         try:
             if not local_id or d.get("kind") not in handlers:
                 frappe.throw(_("Invalid document"))
+            if not license.allows(lic, d.get("created")):
+                frappe.throw(lic.get("message") or _("Van Sales licence is not valid"))
             frappe.db.savepoint("van_sales_push")
             out = handlers[d["kind"]](p, d)
             frappe.db.commit()
@@ -450,7 +457,7 @@ def _invoice_changes(p, since, customers):
 
 
 @frappe.whitelist()
-def delta(pos_profile, since, territory=None):
+def delta(pos_profile, since, territory=None, device_id=None, app_version=None):
     """Live sync: everything that changed in ERPNext since `since` (the cursor
     from the previous call) - invoices, van stock, prices, customers, items
     and the user's shift. Small enough to call every few seconds."""
@@ -504,6 +511,7 @@ def delta(pos_profile, since, territory=None):
         "customers": changed_customers,
         "route": customers,
         "shift": _shift_payload(shift.name) if shift else None,
+        "license": license.check(device_id, frappe.session.user, app_version),
         **_removed(p, since),
     }
 

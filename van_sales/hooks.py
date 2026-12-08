@@ -10,3 +10,6 @@ required_apps = ["erpnext"]
 # creates the Van Sales ID custom fields and the Van Sales User role
 after_install = "van_sales.install.setup"
 after_migrate = "van_sales.install.setup"
+
+# re-checks the licence with the app provider's licence server once a day
+scheduler_events = {"daily": ["van_sales.license.refresh"]}

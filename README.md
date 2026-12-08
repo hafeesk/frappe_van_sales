@@ -55,3 +55,20 @@ bench restart
 - **Batch-tracked items:** in Stock Settings, turn on automatic serial/batch bundle creation for outward transactions, so van invoices can pick batches automatically.
 - **Negative stock:** keep it disabled, so the van can't sell more than it holds.
 - **Unallocated payments:** any part of a payment not allocated to an invoice stays on the customer as an advance.
+
+
+## Licence
+
+The app needs a licence from your app provider's licence server (app `van_license`).
+
+1. Open **Van Sales Settings** and fill *Licence server*, *Licence key* and *Public key*
+   (your provider gives you these three lines), then **Save**. **Check licence now** shows
+   status, plan, expiry and phones in use.
+2. Each phone is checked at sign-in and every 6 hours (and the site once a day).
+3. If the licence expires, is switched off, or a phone is blocked / over the limit, the
+   app shows a red banner and stops new sales and collections. Sales already saved on the
+   phone before the expiry date are still accepted, so nothing is lost.
+4. If the licence server can't be reached the site keeps working on the last signed answer
+   for the provider's offline days (default 7).
+
+Without a licence set up, pushes from the app are refused.
