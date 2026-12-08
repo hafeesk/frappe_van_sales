@@ -347,11 +347,11 @@ def push(pos_profile, docs, device_id=None, app_version=None):
             results.append({"localId": local_id, "status": "skipped"})
             continue
         try:
+            frappe.db.savepoint("van_sales_push")
             if not local_id or d.get("kind") not in handlers:
                 frappe.throw(_("Invalid document"))
             if not license.allows(lic, d.get("created")):
                 frappe.throw(lic.get("message") or _("Van Sales licence is not valid"))
-            frappe.db.savepoint("van_sales_push")
             out = handlers[d["kind"]](p, d)
             frappe.db.commit()
             results.append({"localId": local_id, "status": "synced", **out})
