@@ -9,8 +9,8 @@ are then created with ignore_permissions, so drivers don't need broad
 Sales/Accounts/Stock roles on the desk.
 """
 
-import json
 
+import json
 import frappe
 from frappe import _
 from frappe.core.doctype.user.user import User
@@ -387,7 +387,36 @@ def changes(pos_profile, since=None, territory=None, days=30):
     cursor = cstr(now_datetime())  # taken before the query so nothing slips between calls
     since = since or cstr(add_days(now_datetime(), -int(days)))
     invoices = _invoice_changes(p, since, _route_customer_names(p, territory))
-    return {"cursor": cursor, "invoices": invoices, "more": len(invoices) >= 1000}
+    return {"cursor": cursor, "invoices": invoices, "more": len(invoices) >= 1000, **_removed(p, since)}
+
+
+def _removed(p, since):
+    """Van documents taken away in ERPNext since `since`, so the app can drop
+    them from its reports and dashboard:
+    - deleted: Sales Invoices / Payment Entries deleted (from Deleted Document)
+    - cancelled_payments: Payment Entries cancelled (docstatus 2)
+    Only documents that came from the app (they carry van_sales_id)."""
+    deleted = []
+    for r in frappe.get_all(
+        "Deleted Document",
+        filters=[["deleted_doctype", "in", ["Sales Invoice", "Payment Entry"]], ["creation", ">", since]],
+        fields=["deleted_doctype", "deleted_name", "data"],
+        limit_page_length=1000,
+    ):
+        try:
+            data = json.loads(r.data or "{}")
+        except Exception:
+            data = {}
+        if data.get("company") not in (None, p.company) or not data.get("van_sales_id"):
+            continue
+        deleted.append({"doctype": r.deleted_doctype, "name": r.deleted_name, "van_sales_id": data.get("van_sales_id")})
+    cancelled = frappe.get_all(
+        "Payment Entry",
+        filters=[["company", "=", p.company], ["docstatus", "=", 2], ["modified", ">", since], ["van_sales_id", "is", "set"]],
+        fields=["name", "van_sales_id"],
+        limit_page_length=1000,
+    )
+    return {"deleted": deleted, "cancelled_payments": cancelled}
 
 
 def _invoice_changes(p, since, customers):
@@ -475,6 +504,7 @@ def delta(pos_profile, since, territory=None):
         "customers": changed_customers,
         "route": customers,
         "shift": _shift_payload(shift.name) if shift else None,
+        **_removed(p, since),
     }
 
 
