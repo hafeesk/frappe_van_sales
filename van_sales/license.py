@@ -50,6 +50,7 @@ def _ask_server(s, device_id=None, user=None, app_version=None):
             data={
                 "license_key": cstr(s.license_key).strip(),
                 "site": get_url(),
+                "site_name": cstr(getattr(frappe.local, "site", "")),
                 "device_id": cstr(device_id),
                 "user": cstr(user),
                 "app_version": cstr(app_version),
@@ -69,6 +70,7 @@ def _ask_server(s, device_id=None, user=None, app_version=None):
 
 def refresh(save=True):  # noqa: ARG001 (save kept for the settings hook)
     """Site-level check (no phone): updates the status shown in Van Sales Settings."""
+    frappe.cache().delete_key(CACHE)  # phones ask again on their next sync
     s = frappe.get_single(SETTINGS)
     payload, token = _ask_server(s)
     if payload is not None:
@@ -94,6 +96,7 @@ def _store(payload, token):
 @frappe.whitelist()
 def check_now():
     frappe.only_for("System Manager")
+    frappe.cache().delete_key(CACHE)  # phones ask again on their next sync
     s = frappe.get_single(SETTINGS)
     payload, token = _ask_server(s)
     if payload is None:
@@ -113,7 +116,9 @@ def check(device_id=None, user=None, app_version=None):
     cache = frappe.cache()
     hit = cache.hget(CACHE, device_id or "_site") or {}
     payload = _verify(hit.get("token"), s.public_key) if hit else None
-    fresh = payload and (now_datetime() - get_datetime(hit.get("at"))).total_seconds() < RECHECK_HOURS * 3600
+    # a good answer is kept 6 hours; a bad one only 5 minutes, so fixes show quickly
+    keep = RECHECK_HOURS * 3600 if payload and payload.get("status") == "active" and payload.get("device_status") in ("ok", "none") else 300
+    fresh = payload and (now_datetime() - get_datetime(hit.get("at"))).total_seconds() < keep
     offline = False
     if not fresh:
         new, token = _ask_server(s, device_id, user, app_version)
@@ -133,9 +138,8 @@ def _state(p, message=None, offline=False, device_id=""):
         return {"status": "unlicensed", "read_only": True, "message": message or "Licence could not be checked.", "features": []}
     status = p.get("status")
     msg = p.get("message") or ""
-    if p.get("site") and p.get("site") != (get_url().split("//")[-1].split(":")[0].split("/")[0].lower()):
-        status, msg = "invalid", "This licence belongs to another site."
-    elif device_id and p.get("device_id") == device_id and p.get("device_status") in ("blocked", "limit"):
+    # (the licence server already checked that the licence belongs to this site)
+    if device_id and p.get("device_id") == device_id and p.get("device_status") in ("blocked", "limit"):
         status = p.get("device_status")
     if offline and get_datetime(p.get("valid_until")) < now_datetime():
         status, msg = "offline", "Licence server not reached for too long. Connect to the internet."
