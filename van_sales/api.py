@@ -552,21 +552,95 @@ def item_stock(pos_profile, item_code):
 
 
 # ----------------------------------------------------------------- driver reports
+def _period_range(period):
+    from frappe.utils import get_first_day
+
+    today = getdate(nowdate())
+    if period == "week":
+        return add_days(today, -6), today
+    if period == "month":
+        return get_first_day(today), today
+    return today, today
+
+
+@frappe.whitelist()
+def my_report_details(pos_profile, period="today", kind="sold", item_code=None):
+    """Rows behind a number on My reports (the signed-in driver's own documents).
+    kind: sold | collected | credit | visits | no_sale | item"""
+    p = _profile(pos_profile)
+    user = frappe.session.user
+    start, today = _period_range(period)
+    rows = []
+    if kind in ("sold", "credit"):
+        filters = {"owner": user, "company": p.company, "docstatus": 1, "is_return": 0, "posting_date": ["between", [start, today]]}
+        if kind == "credit":
+            filters["outstanding_amount"] = [">", 0]
+        for i in frappe.get_all(
+            "Sales Invoice", filters=filters,
+            fields=["name", "customer", "customer_name", "posting_date", "posting_time", "grand_total", "outstanding_amount", "status", "van_sales_id"],
+            order_by="posting_date desc, posting_time desc", limit_page_length=500,
+        ):
+            rows.append({
+                "title": i.customer_name or i.customer, "ref": i.name, "date": cstr(i.posting_date),
+                "time": cstr(i.posting_time)[:5], "amount": flt(i.grand_total), "outstanding": flt(i.outstanding_amount),
+                "status": i.status, "van_sales_id": i.van_sales_id,
+            })
+    elif kind == "collected":
+        for pe in frappe.get_all(
+            "Payment Entry",
+            filters={"owner": user, "company": p.company, "docstatus": 1, "payment_type": "Receive", "posting_date": ["between", [start, today]]},
+            fields=["name", "party", "party_name", "posting_date", "paid_amount", "mode_of_payment", "reference_no", "unallocated_amount"],
+            order_by="posting_date desc, creation desc", limit_page_length=500,
+        ):
+            rows.append({
+                "title": pe.party_name or pe.party, "ref": pe.name, "date": cstr(pe.posting_date), "amount": flt(pe.paid_amount),
+                "mode": pe.mode_of_payment, "reference_no": pe.reference_no, "on_account": flt(pe.unallocated_amount),
+            })
+    elif kind in ("visits", "no_sale"):
+        filters = {"user": user, "visited_at": ["between", [cstr(start) + " 00:00:00", cstr(today) + " 23:59:59"]]}
+        if kind == "no_sale":
+            filters["outcome"] = "No sale"
+        for v in frappe.get_all(
+            "Van Visit", filters=filters,
+            fields=["customer", "outcome", "reason", "amount", "visited_at"], order_by="visited_at desc", limit_page_length=500,
+        ):
+            rows.append({
+                "title": frappe.db.get_value("Customer", v.customer, "customer_name") or v.customer if v.customer else "",
+                "date": cstr(v.visited_at)[:10], "time": cstr(v.visited_at)[11:16], "amount": flt(v.amount),
+                "outcome": v.outcome, "reason": v.reason,
+            })
+    elif kind == "item" and item_code:
+        names = frappe.get_all(
+            "Sales Invoice",
+            filters={"owner": user, "company": p.company, "docstatus": 1, "is_return": 0, "posting_date": ["between", [start, today]]},
+            pluck="name",
+        )
+        if names:
+            inv = {i.name: i for i in frappe.get_all(
+                "Sales Invoice", filters={"name": ["in", names]}, fields=["name", "customer", "customer_name", "posting_date"])}
+            for it in frappe.get_all(
+                "Sales Invoice Item",
+                filters={"parenttype": "Sales Invoice", "parent": ["in", names], "item_code": item_code},
+                fields=["parent", "qty", "rate", "amount"], order_by="creation desc",
+            ):
+                i = inv[it.parent]
+                rows.append({
+                    "title": i.customer_name or i.customer, "ref": i.name, "date": cstr(i.posting_date),
+                    "qty": flt(it.qty), "rate": flt(it.rate), "amount": flt(it.amount),
+                })
+            rows.sort(key=lambda x: x["date"], reverse=True)
+    return {"period": period, "from": cstr(start), "to": cstr(today), "kind": kind, "rows": rows}
+
+
 @frappe.whitelist()
 def my_report(pos_profile, period="today"):
     """The signed-in driver's own numbers for today / week (last 7 days) /
     month (this calendar month), compared with the period before."""
-    from frappe.utils import get_first_day, date_diff
+    from frappe.utils import date_diff
 
     p = _profile(pos_profile)
     user = frappe.session.user
-    today = getdate(nowdate())
-    if period == "week":
-        start = add_days(today, -6)
-    elif period == "month":
-        start = get_first_day(today)
-    else:
-        start = today
+    start, today = _period_range(period)
     days = date_diff(today, start) + 1
     prev_start, prev_end = add_days(start, -days), add_days(start, -1)
 
