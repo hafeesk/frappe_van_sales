@@ -57,13 +57,18 @@ def _ask_server(s, device_id=None, user=None, app_version=None):
             },
             timeout=10,
         )
-        r.raise_for_status()
+        if r.status_code != 200:
+            frappe.local.van_license_error = f"Licence server answered HTTP {r.status_code}: {r.text[:300]}"
+            frappe.log_error(title="Van Sales: licence server error", message=frappe.local.van_license_error)
+            return None, None
         token = (r.json().get("message") or {}).get("token")
-    except Exception:
+    except Exception as e:
+        frappe.local.van_license_error = f"Licence server not reachable: {e}"
         frappe.log_error(title="Van Sales: licence server not reachable")
         return None, None
     payload = _verify(token, s.public_key)
     if payload is None:
+        frappe.local.van_license_error = "The licence server's answer does not match the public key. Copy the public key again."
         frappe.log_error(title="Van Sales: licence answer has a bad signature (check the public key)")
     return payload, token
 
@@ -100,7 +105,7 @@ def check_now():
     s = frappe.get_single(SETTINGS)
     payload, token = _ask_server(s)
     if payload is None:
-        frappe.throw("Could not get a valid answer from the licence server. Check the server address, licence key and public key.")
+        frappe.throw(getattr(frappe.local, "van_license_error", None) or "Fill in the licence server, licence key and public key.")
     _store(payload, token)
     return payload
 
