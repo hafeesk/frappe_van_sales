@@ -35,6 +35,9 @@ def setup():
     }
     create_custom_fields({dt: [dict(shift)] for dt in ("Sales Invoice", "Payment Entry")}, update=True)
 
+    # customers added from the phone (prevents duplicates when a sync is retried)
+    create_custom_fields({"Customer": [dict(field, insert_after="customer_group")]}, update=True)
+
     # footer printed at the bottom of van receipts (e.g. return policy, thank-you line, Arabic text)
     create_custom_fields({"POS Profile": [{
         "fieldname": "van_receipt_footer",

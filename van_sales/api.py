@@ -332,6 +332,7 @@ def push(pos_profile, docs, device_id=None, app_version=None):
     lic = license.check(device_id, frappe.session.user, app_version)
 
     handlers = {
+        "customer": _make_customer,
         "open_shift": _make_open_shift,
         "invoice": _make_invoice,
         "payment": _make_payment,
@@ -352,6 +353,8 @@ def push(pos_profile, docs, device_id=None, app_version=None):
                 frappe.throw(_("Invalid document"))
             if not license.allows(lic, d.get("created")):
                 frappe.throw(lic.get("message") or _("Van Sales licence is not valid"))
+            if cstr(d.get("customer")).startswith("local:"):
+                d["customer"] = _local_customer(d["customer"])
             out = handlers[d["kind"]](p, d)
             frappe.db.commit()
             results.append({"localId": local_id, "status": "synced", **out})
@@ -916,6 +919,53 @@ def _close(p, op, closing, local_id=None, end=None):
 
 
 # ----------------------------------------------------------------- document builders
+def _local_customer(ref):
+    """'local:<id>' (customer added on the phone) -> Customer name in ERPNext."""
+    name = frappe.db.get_value("Customer", {"van_sales_id": ref.split(":", 1)[1]}, "name")
+    if not name:
+        frappe.throw(_("The new customer is not in ERPNext yet"))
+    return name
+
+
+def _make_customer(p, d):
+    """New customer added by the driver on the phone."""
+    found = frappe.db.get_value("Customer", {"van_sales_id": d["localId"]}, ["name", "customer_name"], as_dict=True)
+    if found:
+        return {"name": found.name, "customer_name": found.customer_name}
+    name = cstr(d.get("customer_name")).strip()
+    if not name:
+        frappe.throw(_("Customer name is required"))
+    group = (
+        cstr(d.get("customer_group"))
+        or next((g.customer_group for g in (p.get("customer_groups") or [])), None)
+        or frappe.db.get_single_value("Selling Settings", "customer_group")
+        or frappe.db.get_value("Customer Group", {"is_group": 0}, "name")
+    )
+    territory = (
+        cstr(d.get("territory"))
+        or frappe.db.get_single_value("Selling Settings", "territory")
+        or frappe.db.get_value("Territory", {"is_group": 0}, "name")
+    )
+    c = frappe.new_doc("Customer")
+    c.update({
+        "customer_name": name,
+        "customer_type": "Company",
+        "customer_group": group,
+        "territory": territory,
+        "tax_id": cstr(d.get("tax_id")).strip() or None,
+        "van_sales_id": d["localId"],
+        # ERPNext makes the primary contact / address from these on insert
+        "mobile_no": cstr(d.get("mobile_no")).strip() or None,
+        "address_line1": cstr(d.get("address_line1")).strip() or None,
+        "city": cstr(d.get("city")).strip() or None,
+        "country": frappe.get_cached_value("Company", p.company, "country"),
+    })
+    if not c.address_line1 or not c.city:
+        c.address_line1 = c.city = None  # an address needs both
+    c.insert(ignore_permissions=True)
+    return {"name": c.name, "customer_name": c.customer_name}
+
+
 def _make_invoice(p, d):
     found = _existing("Sales Invoice", d["localId"])
     if found:

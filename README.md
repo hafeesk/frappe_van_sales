@@ -72,3 +72,8 @@ The app needs a licence from your app provider's licence server (app `van_licens
    for the provider's offline days (default 7).
 
 Without a licence set up, pushes from the app are refused.
+
+
+## New customers from the app
+
+Drivers can add a customer on the phone (works offline). The push creates the **Customer** (customer group from the POS Profile's customer groups or Selling Settings, territory = the van's route), with a primary contact (mobile) and address when given. The custom field `van_sales_id` on Customer prevents duplicates; invoices and payments made for the new customer before it synced are linked to it automatically.
