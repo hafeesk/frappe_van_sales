@@ -81,4 +81,4 @@ Drivers can add a customer on the phone (works offline). The push creates the **
 
 ## Customers per salesman
 
-If the signed-in user is linked to a **Sales Person** (User → Employee *User ID* → Sales Person *Employee*), the app gets only the customers that have that Sales Person in their **Sales Team**. Users without a Sales Person keep getting the customers of the route's territory. The POS Profile's customer groups still apply. Customers added on the phone get the driver's Sales Person (100%) in their Sales Team, and invoices take the customer's Sales Team as usual.
+If the signed-in user is linked to a **Sales Person** (User → Employee *User ID* → Sales Person *Employee*), the app gets only the customers that have that Sales Person in their **Sales Team**. Users without a Sales Person keep getting the customers of the route's territory. The POS Profile's customer groups still apply. Customers added on the phone get the driver's Sales Person (100%) in their Sales Team, and every invoice from the app gets the customer's Sales Team (or, if the customer has none, the driver's own Sales Person at 100%).

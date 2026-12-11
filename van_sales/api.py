@@ -983,6 +983,27 @@ def _make_customer(p, d):
     return {"name": c.name, "customer_name": c.customer_name}
 
 
+def _set_sales_team(si):
+    """Sales Person on the invoice = the customer's Sales Team; if the customer
+    has none, the driver's own Sales Person (100%)."""
+    rows = frappe.get_all(
+        "Sales Team",
+        filters={"parenttype": "Customer", "parent": si.customer},
+        fields=["sales_person", "allocated_percentage", "commission_rate"],
+        order_by="idx asc",
+    )
+    if not rows:
+        sp = _sales_person()
+        rows = [frappe._dict(sales_person=sp, allocated_percentage=100, commission_rate=0)] if sp else []
+    si.set("sales_team", [])
+    for r in rows:
+        si.append("sales_team", {
+            "sales_person": r.sales_person,
+            "allocated_percentage": flt(r.allocated_percentage) or (100 if len(rows) == 1 else 0),
+            "commission_rate": flt(r.commission_rate),
+        })
+
+
 def _make_invoice(p, d):
     found = _existing("Sales Invoice", d["localId"])
     if found:
@@ -1018,6 +1039,7 @@ def _make_invoice(p, d):
         si.taxes_and_charges = p.taxes_and_charges
         for t in get_taxes_and_charges("Sales Taxes and Charges Template", p.taxes_and_charges) or []:
             si.append("taxes", t)
+    _set_sales_team(si)
     si.flags.ignore_permissions = True
     si.insert()
     si.submit()
