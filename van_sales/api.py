@@ -293,7 +293,7 @@ def bootstrap(pos_profile, territory=None, device_id=None, app_version=None):
             "allow_rate_change": 1 if p.get("allow_rate_change") else 0,
         },
         "license": lic,
-        "license": lic,
+        "most_sold": _most_sold(p.company),
         "customers": customers,
         "items": items,
         "item_groups": groups,
@@ -552,6 +552,31 @@ def item_stock(pos_profile, item_code):
 
 
 # ----------------------------------------------------------------- driver reports
+def _most_sold(company, days=30, limit=30):
+    """Best-selling items of the whole company over the last `days` days
+    (all invoices, not only van ones), cached for an hour."""
+    key = f"van_sales_most_sold:{company}:{days}:{limit}"
+    hit = frappe.cache().get_value(key)
+    if hit is not None:
+        return hit
+    rows = frappe.db.sql(
+        """
+        select sii.item_code, sum(sii.stock_qty) as qty
+        from `tabSales Invoice Item` sii
+        join `tabSales Invoice` si on si.name = sii.parent
+        where si.docstatus = 1 and si.is_return = 0 and si.company = %s and si.posting_date >= %s
+        group by sii.item_code
+        order by qty desc
+        limit %s
+        """,
+        (company, add_days(nowdate(), -days), limit),
+        as_dict=True,
+    )
+    out = [{"item_code": r.item_code, "qty": flt(r.qty)} for r in rows]
+    frappe.cache().set_value(key, out, expires_in_sec=3600)
+    return out
+
+
 def _period_range(period):
     from frappe.utils import get_first_day
 
