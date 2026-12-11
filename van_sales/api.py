@@ -202,13 +202,8 @@ def bootstrap(pos_profile, territory=None, device_id=None, app_version=None):
     lic = license.check(device_id, frappe.session.user, app_version)
     company = p.company
 
-    # customers (route = territory; also respects the profile's customer groups)
-    filters = {"disabled": 0}
-    if territory:
-        filters["territory"] = territory
-    groups = [g.customer_group for g in (p.get("customer_groups") or [])]
-    if groups:
-        filters["customer_group"] = ["in", groups]
+    # customers: the driver's own (Sales Person) or the route's territory
+    filters = _customer_filters(p, territory)
     customers = frappe.get_all(
         "Customer",
         filters=filters,
@@ -374,14 +369,35 @@ INVOICE_FIELDS = [
 ]
 
 
-def _route_customer_names(p, territory=None):
+def _sales_person(user=None):
+    """Sales Person of the signed-in user: User -> Employee (User ID) -> Sales Person (Employee)."""
+    user = user or frappe.session.user
+    employee = frappe.db.get_value("Employee", {"user_id": user, "status": "Active"}, "name")
+    if not employee:
+        return None
+    return frappe.db.get_value("Sales Person", {"employee": employee, "enabled": 1, "is_group": 0}, "name")
+
+
+def _customer_filters(p, territory=None):
+    """Which customers the driver gets:
+    - user linked to a Sales Person -> only customers with that Sales Person in their Sales Team
+    - otherwise -> customers of the route's territory (as before)
+    The POS Profile's customer groups, if set, still apply."""
     filters = {"disabled": 0}
-    if territory:
+    sp = _sales_person()
+    if sp:
+        names = frappe.get_all("Sales Team", filters={"parenttype": "Customer", "sales_person": sp}, pluck="parent")
+        filters["name"] = ["in", names or ["__none__"]]
+    elif territory:
         filters["territory"] = territory
     groups = [g.customer_group for g in (p.get("customer_groups") or [])]
     if groups:
         filters["customer_group"] = ["in", groups]
-    return frappe.get_all("Customer", filters=filters, pluck="name")
+    return filters
+
+
+def _route_customer_names(p, territory=None):
+    return frappe.get_all("Customer", filters=_customer_filters(p, territory), pluck="name")
 
 
 @frappe.whitelist()
@@ -960,6 +976,9 @@ def _make_customer(p, d):
     })
     if not c.address_line1 or not c.city:
         c.address_line1 = c.city = None  # an address needs both
+    sp = _sales_person()
+    if sp:
+        c.append("sales_team", {"sales_person": sp, "allocated_percentage": 100})
     c.insert(ignore_permissions=True)
     return {"name": c.name, "customer_name": c.customer_name}
 

@@ -77,3 +77,8 @@ Without a licence set up, pushes from the app are refused.
 ## New customers from the app
 
 Drivers can add a customer on the phone (works offline). The push creates the **Customer** (customer group from the POS Profile's customer groups or Selling Settings, territory = the van's route), with a primary contact (mobile) and address when given. The custom field `van_sales_id` on Customer prevents duplicates; invoices and payments made for the new customer before it synced are linked to it automatically.
+
+
+## Customers per salesman
+
+If the signed-in user is linked to a **Sales Person** (User → Employee *User ID* → Sales Person *Employee*), the app gets only the customers that have that Sales Person in their **Sales Team**. Users without a Sales Person keep getting the customers of the route's territory. The POS Profile's customer groups still apply. Customers added on the phone get the driver's Sales Person (100%) in their Sales Team, and invoices take the customer's Sales Team as usual.
