@@ -227,11 +227,9 @@ def bootstrap(pos_profile, territory=None, device_id=None, app_version=None):
     for c in customers:
         c["credit_limit"] = limits.get(c.name, 0)
 
-    # items (respects the profile's item groups)
+    # items
     item_filters = {"disabled": 0, "is_sales_item": 1, "has_variants": 0}
-    item_groups = [g.item_group for g in (p.get("item_groups") or [])]
-    if item_groups:
-        item_filters["item_group"] = ["in", item_groups]
+    # all sales items (the POS Profile's item group list is not used as a filter)
     items = frappe.get_all(
         "Item",
         filters=item_filters,
