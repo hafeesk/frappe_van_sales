@@ -594,6 +594,36 @@ def _most_sold(company, days=30, limit=30):
     return out
 
 
+def _my_invoices(p, start, end, fields, extra=None):
+    """Invoices for My reports: only those made in the van app (van_sales_id),
+    and only the driver's own — made by this user, or with the user's Sales
+    Person in the invoice's Sales Team."""
+    user = frappe.session.user
+    filters = {
+        "company": p.company, "docstatus": 1, "is_return": 0,
+        "posting_date": ["between", [start, end]], "van_sales_id": ["is", "set"],
+    }
+    filters.update(extra or {})
+    rows = frappe.get_all("Sales Invoice", filters=filters, fields=list({*fields, "name", "owner"}), limit_page_length=0)
+    sp = _sales_person(user)
+    mine_sp = set()
+    if sp and rows:
+        mine_sp = set(frappe.get_all(
+            "Sales Team",
+            filters={"parenttype": "Sales Invoice", "sales_person": sp, "parent": ["in", [r.name for r in rows]]},
+            pluck="parent",
+        ))
+    return [r for r in rows if r.owner == user or r.name in mine_sp]
+
+
+def _my_payment_filters(p, start, end):
+    """Payments for My reports: made in the van app by this user."""
+    return {
+        "owner": frappe.session.user, "company": p.company, "docstatus": 1, "payment_type": "Receive",
+        "posting_date": ["between", [start, end]], "van_sales_id": ["is", "set"],
+    }
+
+
 def _period_range(period):
     from frappe.utils import get_first_day
 
@@ -614,14 +644,14 @@ def my_report_details(pos_profile, period="today", kind="sold", item_code=None):
     start, today = _period_range(period)
     rows = []
     if kind in ("sold", "credit"):
-        filters = {"owner": user, "company": p.company, "docstatus": 1, "is_return": 0, "posting_date": ["between", [start, today]]}
-        if kind == "credit":
-            filters["outstanding_amount"] = [">", 0]
-        for i in frappe.get_all(
-            "Sales Invoice", filters=filters,
-            fields=["name", "customer", "customer_name", "posting_date", "posting_time", "grand_total", "outstanding_amount", "status", "van_sales_id"],
-            order_by="posting_date desc, posting_time desc", limit_page_length=500,
-        ):
+        extra = {"outstanding_amount": [">", 0]} if kind == "credit" else None
+        inv = _my_invoices(
+            p, start, today,
+            ["name", "customer", "customer_name", "posting_date", "posting_time", "grand_total", "outstanding_amount", "status", "van_sales_id"],
+            extra,
+        )
+        inv.sort(key=lambda i: (cstr(i.posting_date), cstr(i.posting_time)), reverse=True)
+        for i in inv[:500]:
             rows.append({
                 "title": i.customer_name or i.customer, "ref": i.name, "date": cstr(i.posting_date),
                 "time": cstr(i.posting_time)[:5], "amount": flt(i.grand_total), "outstanding": flt(i.outstanding_amount),
@@ -630,7 +660,7 @@ def my_report_details(pos_profile, period="today", kind="sold", item_code=None):
     elif kind == "collected":
         for pe in frappe.get_all(
             "Payment Entry",
-            filters={"owner": user, "company": p.company, "docstatus": 1, "payment_type": "Receive", "posting_date": ["between", [start, today]]},
+            filters=_my_payment_filters(p, start, today),
             fields=["name", "party", "party_name", "posting_date", "paid_amount", "mode_of_payment", "reference_no", "unallocated_amount", "van_sales_id"],
             order_by="posting_date desc, creation desc", limit_page_length=500,
         ):
@@ -653,11 +683,7 @@ def my_report_details(pos_profile, period="today", kind="sold", item_code=None):
                 "outcome": v.outcome, "reason": v.reason,
             })
     elif kind == "item" and item_code:
-        names = frappe.get_all(
-            "Sales Invoice",
-            filters={"owner": user, "company": p.company, "docstatus": 1, "is_return": 0, "posting_date": ["between", [start, today]]},
-            pluck="name",
-        )
+        names = [i.name for i in _my_invoices(p, start, today, ["name"])]
         if names:
             inv = {i.name: i for i in frappe.get_all(
                 "Sales Invoice", filters={"name": ["in", names]}, fields=["name", "customer", "customer_name", "posting_date"])}
@@ -688,11 +714,7 @@ def my_report(pos_profile, period="today"):
     prev_start, prev_end = add_days(start, -days), add_days(start, -1)
 
     def invoices(a, b):
-        return frappe.get_all(
-            "Sales Invoice",
-            filters={"owner": user, "company": p.company, "docstatus": 1, "is_return": 0, "posting_date": ["between", [a, b]]},
-            fields=["name", "customer", "posting_date", "grand_total", "outstanding_amount"],
-        )
+        return _my_invoices(p, a, b, ["name", "customer", "posting_date", "grand_total", "outstanding_amount"])
 
     inv = invoices(start, today)
     prev_sold = sum(flt(i.grand_total) for i in invoices(prev_start, prev_end))
@@ -705,7 +727,7 @@ def my_report(pos_profile, period="today"):
         flt(r.paid_amount)
         for r in frappe.get_all(
             "Payment Entry",
-            filters={"owner": user, "company": p.company, "docstatus": 1, "payment_type": "Receive", "posting_date": ["between", [start, today]]},
+            filters=_my_payment_filters(p, start, today),
             fields=["paid_amount"],
         )
     )
