@@ -1005,6 +1005,27 @@ def _make_customer(p, d):
     return {"name": c.name, "customer_name": c.customer_name}
 
 
+@frappe.whitelist(methods=["POST"])
+def submit_draft(pos_profile, name):
+    """Submit a draft Sales Invoice that was made in the van app."""
+    p = _profile(pos_profile)
+    si = frappe.get_doc("Sales Invoice", name)
+    if not si.get("van_sales_id") or si.company != p.company:
+        frappe.throw(_("Only draft invoices made in the van app can be submitted here"))
+    if si.docstatus == 0:
+        if si.owner != frappe.session.user and "System Manager" not in frappe.get_roles():
+            frappe.throw(_("Only the driver who made this draft can submit it"))
+        si.flags.ignore_permissions = True
+        si.submit()
+    elif si.docstatus == 2:
+        frappe.throw(_("This invoice is cancelled"))
+    si.reload()
+    return {
+        "name": si.name, "docstatus": si.docstatus, "status": si.status,
+        "grand_total": flt(si.grand_total), "outstanding_amount": flt(si.outstanding_amount), "modified": cstr(si.modified),
+    }
+
+
 def _set_sales_team(si):
     """Sales Person on the invoice = the customer's Sales Team; if the customer
     has none, the driver's own Sales Person (100%)."""
