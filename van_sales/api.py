@@ -1064,8 +1064,9 @@ def _make_invoice(p, d):
     _set_sales_team(si)
     si.flags.ignore_permissions = True
     si.insert()
-    si.submit()
-    return {"name": si.name, "grand_total": flt(si.grand_total)}
+    if not d.get("draft"):
+        si.submit()  # a draft from the app stays Draft until submitted in ERPNext
+    return {"name": si.name, "grand_total": flt(si.grand_total), "docstatus": si.docstatus}
 
 
 def _make_payment(p, d):
