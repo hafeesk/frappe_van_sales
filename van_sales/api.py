@@ -15,7 +15,7 @@ import frappe
 from frappe import _
 from frappe.core.doctype.user.user import User
 from frappe.rate_limiter import rate_limit
-from frappe.utils import cstr, flt, get_datetime, getdate, add_days, now_datetime, nowdate, nowtime, strip_html
+from frappe.utils import cint, cstr, flt, get_datetime, getdate, add_days, now_datetime, nowdate, nowtime, strip_html
 
 from van_sales import license
 from erpnext.accounts.party import get_party_account
@@ -1023,6 +1023,44 @@ def submit_draft(pos_profile, name):
     return {
         "name": si.name, "docstatus": si.docstatus, "status": si.status,
         "grand_total": flt(si.grand_total), "outstanding_amount": flt(si.outstanding_amount), "modified": cstr(si.modified),
+    }
+
+
+@frappe.whitelist(methods=["POST"])
+def update_draft(pos_profile, name, lines, submit=0):
+    """Replace the items of a van-app draft invoice (edited on the phone);
+    submit it too when `submit` is set."""
+    p = _profile(pos_profile)
+    if isinstance(lines, str):
+        lines = json.loads(lines)
+    si = frappe.get_doc("Sales Invoice", name)
+    if not si.get("van_sales_id") or si.company != p.company:
+        frappe.throw(_("Only draft invoices made in the van app can be edited here"))
+    if si.docstatus != 0:
+        frappe.throw(_("This invoice is already submitted or cancelled"))
+    if si.owner != frappe.session.user and "System Manager" not in frappe.get_roles():
+        frappe.throw(_("Only the driver who made this draft can change it"))
+    if not lines:
+        frappe.throw(_("Invoice has no items"))
+    si.set("items", [])
+    for line in lines:
+        si.append("items", {
+            "item_code": line["item_code"],
+            "qty": flt(line["qty"]),
+            "rate": flt(line["rate"]),
+            "warehouse": p.warehouse,
+            "cost_center": p.cost_center,
+        })
+    si.flags.ignore_permissions = True
+    si.save()
+    if cint(submit):
+        si.submit()
+    si.reload()
+    return {
+        "name": si.name, "docstatus": si.docstatus, "status": si.status,
+        "grand_total": flt(si.grand_total), "net_total": flt(si.net_total),
+        "total_taxes_and_charges": flt(si.total_taxes_and_charges),
+        "outstanding_amount": flt(si.outstanding_amount), "modified": cstr(si.modified),
     }
 
 
