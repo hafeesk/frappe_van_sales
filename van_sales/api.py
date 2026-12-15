@@ -1268,7 +1268,7 @@ def _make_visit(p, d):
     v = frappe.get_doc({
         "doctype": "Van Visit",
         "customer": d.get("customer"),
-        "outcome": d.get("outcome") or "Sale",
+        "outcome": {"Draft order": "Sale"}.get(d.get("outcome"), d.get("outcome")) or "Sale",
         "reason": d.get("reason"),
         "amount": flt(d.get("amount")),
         "visited_at": get_datetime(d.get("visited_at")) if d.get("visited_at") else now_datetime(),
