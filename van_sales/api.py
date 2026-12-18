@@ -768,6 +768,145 @@ def my_report(pos_profile, period="today"):
     }
 
 
+# ----------------------------------------------------------------- date-range reports (mobile)
+def _range(from_date, to_date):
+    from frappe.utils import date_diff
+
+    start = getdate(from_date or nowdate())
+    end = getdate(to_date or from_date or nowdate())
+    if end < start:
+        start, end = end, start
+    if date_diff(end, start) > 366:
+        frappe.throw(_("Pick a range of one year or less."))
+    return start, end
+
+
+@frappe.whitelist()
+def daily_sales_report(pos_profile, from_date=None, to_date=None):
+    """The driver's own van invoices between two dates, totalled per day,
+    split into paid now and on credit."""
+    p = _profile(pos_profile)
+    start, end = _range(from_date, to_date)
+    inv = _my_invoices(
+        p, start, end,
+        ["name", "customer", "customer_name", "posting_date", "posting_time", "net_total",
+         "total_taxes_and_charges", "grand_total", "outstanding_amount", "total_qty", "status", "van_sales_id"],
+    )
+    inv.sort(key=lambda i: (cstr(i.posting_date), cstr(i.posting_time)))
+    days = {}
+    for i in inv:
+        d = days.setdefault(cstr(i.posting_date), {"date": cstr(i.posting_date), "invoices": 0, "net": 0, "tax": 0, "grand": 0, "credit": 0, "qty": 0})
+        d["invoices"] += 1
+        d["net"] += flt(i.net_total)
+        d["tax"] += flt(i.total_taxes_and_charges)
+        d["grand"] += flt(i.grand_total)
+        d["credit"] += flt(i.outstanding_amount)
+        d["qty"] += flt(i.total_qty)
+    for d in days.values():
+        d["paid"] = d["grand"] - d["credit"]
+    rows = [{
+        "title": i.customer_name or i.customer, "ref": i.name, "date": cstr(i.posting_date), "time": cstr(i.posting_time)[:5],
+        "net": flt(i.net_total), "tax": flt(i.total_taxes_and_charges), "amount": flt(i.grand_total),
+        "outstanding": flt(i.outstanding_amount), "status": i.status, "van_sales_id": i.van_sales_id, "doctype": "Sales Invoice",
+    } for i in inv]
+    tot = {k: sum(d[k] for d in days.values()) for k in ("invoices", "net", "tax", "grand", "credit", "paid", "qty")}
+    return {"from": cstr(start), "to": cstr(end), "days": sorted(days.values(), key=lambda d: d["date"]), "rows": rows, "totals": tot}
+
+
+@frappe.whitelist()
+def stock_sales_report(pos_profile, from_date=None, to_date=None):
+    """Item-wise movement of the van warehouse between two dates:
+    opening, loaded (in), sold, other out, closing — from the Stock Ledger."""
+    p = _profile(pos_profile)
+    start, end = _range(from_date, to_date)
+    wh = p.warehouse
+    opening = dict(frappe.db.sql(
+        """select item_code, sum(actual_qty) from `tabStock Ledger Entry`
+           where warehouse=%s and is_cancelled=0 and posting_date < %s group by item_code""",
+        (wh, start),
+    ))
+    moves = frappe.db.sql(
+        """select item_code, voucher_type,
+                  sum(case when actual_qty > 0 then actual_qty else 0 end) as qty_in,
+                  sum(case when actual_qty < 0 then -actual_qty else 0 end) as qty_out
+           from `tabStock Ledger Entry`
+           where warehouse=%s and is_cancelled=0 and posting_date between %s and %s
+           group by item_code, voucher_type""",
+        (wh, start, end), as_dict=True,
+    )
+    sold_amt = dict(frappe.db.sql(
+        """select sii.item_code, sum(sii.amount) from `tabSales Invoice Item` sii
+           join `tabSales Invoice` si on si.name = sii.parent
+           where si.docstatus=1 and si.update_stock=1 and sii.warehouse=%s and si.posting_date between %s and %s
+           group by sii.item_code""",
+        (wh, start, end),
+    ))
+    items = {}
+
+    def row(code):
+        return items.setdefault(code, {"item_code": code, "opening": flt(opening.get(code)), "loaded": 0, "sold": 0, "returned": 0, "other_out": 0})
+
+    for m in moves:
+        r = row(m.item_code)
+        if m.voucher_type == "Sales Invoice":
+            r["sold"] += flt(m.qty_out)
+            r["returned"] += flt(m.qty_in)  # sales returns back into the van
+        else:
+            r["loaded"] += flt(m.qty_in)
+            r["other_out"] += flt(m.qty_out)
+    for code, q in opening.items():
+        if flt(q):
+            row(code)
+    if items:
+        info = {i.name: i for i in frappe.get_all(
+            "Item", filters={"name": ["in", list(items)]}, fields=["name", "item_name", "stock_uom", "item_group"])}
+    else:
+        info = {}
+    out = []
+    for code, r in items.items():
+        r["closing"] = r["opening"] + r["loaded"] + r["returned"] - r["sold"] - r["other_out"]
+        r["sold_amount"] = flt(sold_amt.get(code))
+        i = info.get(code) or {}
+        r.update({"item_name": i.get("item_name") or code, "uom": i.get("stock_uom"), "item_group": i.get("item_group")})
+        out.append(r)
+    out.sort(key=lambda r: (-r["sold"], r["item_name"]))
+    tot = {k: sum(r[k] for r in out) for k in ("opening", "loaded", "sold", "returned", "other_out", "closing", "sold_amount")}
+    return {"from": cstr(start), "to": cstr(end), "warehouse": wh, "rows": out, "totals": tot}
+
+
+@frappe.whitelist()
+def collection_report(pos_profile, from_date=None, to_date=None):
+    """Payments the driver collected in the van app between two dates,
+    with totals per payment mode and per day."""
+    p = _profile(pos_profile)
+    start, end = _range(from_date, to_date)
+    pes = frappe.get_all(
+        "Payment Entry",
+        filters=_my_payment_filters(p, start, end),
+        fields=["name", "party", "party_name", "posting_date", "creation", "paid_amount", "mode_of_payment",
+                "reference_no", "unallocated_amount", "van_sales_id"],
+        order_by="posting_date asc, creation asc", limit_page_length=0,
+    )
+    modes, days, rows = {}, {}, []
+    for pe in pes:
+        amt = flt(pe.paid_amount)
+        modes[pe.mode_of_payment] = modes.get(pe.mode_of_payment, 0) + amt
+        d = days.setdefault(cstr(pe.posting_date), {"date": cstr(pe.posting_date), "count": 0, "amount": 0})
+        d["count"] += 1
+        d["amount"] += amt
+        rows.append({
+            "title": pe.party_name or pe.party, "ref": pe.name, "date": cstr(pe.posting_date), "time": cstr(pe.creation)[11:16],
+            "amount": amt, "mode": pe.mode_of_payment, "reference_no": pe.reference_no,
+            "on_account": flt(pe.unallocated_amount), "van_sales_id": pe.van_sales_id, "doctype": "Payment Entry",
+        })
+    return {
+        "from": cstr(start), "to": cstr(end), "rows": rows,
+        "modes": [{"mode": k, "amount": v} for k, v in sorted(modes.items(), key=lambda x: -x[1])],
+        "days": sorted(days.values(), key=lambda d: d["date"]),
+        "totals": {"count": len(rows), "amount": sum(modes.values())},
+    }
+
+
 # ----------------------------------------------------------------- shifts (POS Opening / Closing Entry)
 def _open_shift(p, user=None):
     """The user's open POS Opening Entry for this profile, if any."""
