@@ -279,6 +279,8 @@ def bootstrap(pos_profile, territory=None, device_id=None, app_version=None):
             "company_phone": frappe.get_cached_value("Company", company, "phone_no") or "",
             "company_address": _company_address(company),
             "receipt_footer": cstr(p.get("van_receipt_footer")) or "",
+            "damaged_warehouse": cstr(p.get("van_damaged_warehouse")) or "",
+            "stock_count_mode": cstr(p.get("van_stock_count_mode")) or "Supervisor review",
             "taxes_and_charges": p.taxes_and_charges or "",
             "taxes": _taxes(p),
             "modes": _modes(p),
@@ -330,6 +332,9 @@ def push(pos_profile, docs, device_id=None, app_version=None):
         "invoice": _make_invoice,
         "payment": _make_payment,
         "reload": _make_reload,
+        "return": _make_return,
+        "damage": _make_damage,
+        "stock_count": _make_stock_count,
         "close_shift": _make_close_shift,
         "visit": _make_visit,
         "gps": _make_gps,
@@ -954,12 +959,13 @@ def _summary(op):
     )
     payments = frappe.get_all(
         "Payment Entry",
-        filters={"van_pos_opening_entry": op.name, "docstatus": 1, "payment_type": "Receive"},
-        fields=["mode_of_payment", "paid_amount"],
+        filters={"van_pos_opening_entry": op.name, "docstatus": 1, "payment_type": ["in", ["Receive", "Pay"]]},
+        fields=["mode_of_payment", "paid_amount", "payment_type"],
     )
     received = {}
-    for pe in payments:
-        received[pe.mode_of_payment] = received.get(pe.mode_of_payment, 0) + flt(pe.paid_amount)
+    for pe in payments:  # refunds of returns (Pay) come out of the drawer
+        sign = -1 if pe.payment_type == "Pay" else 1
+        received[pe.mode_of_payment] = received.get(pe.mode_of_payment, 0) + sign * flt(pe.paid_amount)
     modes = []
     seen = set()
     for b in op.balance_details:
@@ -979,6 +985,8 @@ def _summary(op):
         "total_qty": sum(flt(i.total_qty) for i in invoices),
         "collected_total": sum(received.values()),
         "credit_total": max(sales - sum(received.values()), 0),
+        "return_count": sum(1 for i in invoices if i.is_return),
+        "returns_total": -sum(flt(i.grand_total) for i in invoices if i.is_return),
         "modes": modes,
     }
 
@@ -1476,3 +1484,225 @@ def _make_reload(p, d):
     mr.insert()
     mr.submit()
     return {"name": mr.name}
+
+
+# ----------------------------------------------------------------- sales return / damage / stock count
+def _damaged_wh(p, needed_for):
+    wh = p.get("van_damaged_warehouse")
+    if not wh:
+        frappe.throw(_("Set Van Damaged Warehouse on POS Profile {0} to {1}").format(p.name, needed_for))
+    return wh
+
+
+def _make_return(p, d):
+    """Customer return as a Sales Invoice return (credit note) with stock.
+    Good items go back into the van; damaged ones into the damaged warehouse.
+    refund: credit (reduces what the customer owes) or a Mode of Payment (cash
+    paid back to the customer: a Pay Payment Entry against the credit note)."""
+    found = _existing("Sales Invoice", d["localId"])
+    if found:
+        return {"name": found.name, "grand_total": flt(frappe.db.get_value("Sales Invoice", found.name, "grand_total"))}
+    lines = [l for l in d.get("lines") or [] if flt(l.get("qty")) > 0]
+    if not lines:
+        frappe.throw(_("Return has no items"))
+    if any(l.get("condition") == "damaged" for l in lines):
+        damaged_wh = _damaged_wh(p, _("take back damaged items"))
+    else:
+        damaged_wh = None
+    against = cstr(d.get("against"))
+    if against.startswith("local:"):
+        against = frappe.db.get_value("Sales Invoice", {"van_sales_id": against[6:], "docstatus": 1}, "name") or ""
+        if not against:
+            frappe.throw(_("The invoice being returned has not synced yet"))
+    refund = cstr(d.get("refund")) or "credit"
+    reason = cstr(d.get("reason"))
+
+    if against:
+        from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
+
+        orig = frappe.db.get_value("Sales Invoice", against, ["customer", "docstatus", "is_return"], as_dict=True)
+        if not orig or orig.docstatus != 1 or orig.is_return or orig.customer != d["customer"]:
+            frappe.throw(_("{0} is not a submitted invoice of {1}").format(against, d["customer"]))
+        si = make_sales_return(against)
+        want = {}
+        for l in lines:
+            want.setdefault(l["item_code"], []).append(l)
+        keep = []
+        for row in si.items:
+            queue = want.get(row.item_code)
+            if not queue:
+                continue
+            l = queue[0]
+            can = -flt(row.qty)  # what is still returnable on this row
+            take = min(can, flt(l["qty"]))
+            if take <= 0:
+                continue
+            l["qty"] = flt(l["qty"]) - take
+            if l["qty"] <= 0:
+                queue.pop(0)
+            row.qty = -take
+            row.stock_qty = -take * flt(row.conversion_factor or 1)
+            row.warehouse = damaged_wh if l.get("condition") == "damaged" else p.warehouse
+            keep.append(row)
+        left = [l["item_code"] for q in want.values() for l in q if flt(l["qty"]) > 0]
+        if left:
+            frappe.throw(_("More returned than sold on {0}: {1}").format(against, ", ".join(left)))
+        si.items = keep
+        if si.meta.has_field("update_outstanding_for_self"):
+            si.update_outstanding_for_self = 0 if refund == "credit" else 1
+    else:
+        si = frappe.new_doc("Sales Invoice")
+        si.update({
+            "customer": d["customer"],
+            "is_return": 1,
+            "selling_price_list": p.selling_price_list,
+            "currency": p.currency,
+            "disable_rounded_total": 1,
+        })
+        for l in lines:
+            si.append("items", {
+                "item_code": l["item_code"],
+                "qty": -flt(l["qty"]),
+                "rate": flt(l.get("rate")),
+                "warehouse": damaged_wh if l.get("condition") == "damaged" else p.warehouse,
+                "cost_center": p.cost_center,
+            })
+        if p.taxes_and_charges:
+            si.taxes_and_charges = p.taxes_and_charges
+            for t in get_taxes_and_charges("Sales Taxes and Charges Template", p.taxes_and_charges) or []:
+                si.append("taxes", t)
+    si.update({
+        "company": p.company,
+        "posting_date": getdate(d.get("date")),
+        "set_posting_time": 1,
+        "update_stock": 1,
+        "cost_center": p.cost_center,
+        "van_sales_id": d["localId"],
+        "van_pos_opening_entry": _shift_for(p, d),
+        "remarks": _("Van sales return · {0}{1}").format(p.name, f" · {reason}" if reason else ""),
+    })
+    _set_sales_team(si)
+    si.flags.ignore_permissions = True
+    si.insert()
+    si.submit()
+
+    out = {"name": si.name, "grand_total": flt(si.grand_total)}
+    if refund != "credit":
+        from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+        paid_from = frappe.db.get_value(
+            "Mode of Payment Account", {"parent": refund, "parenttype": "Mode of Payment", "company": p.company}, "default_account")
+        if not paid_from:
+            frappe.throw(_("Mode of Payment {0} has no default account for {1}").format(refund, p.company))
+        si.reload()
+        if flt(si.outstanding_amount) < 0:
+            pe = get_payment_entry("Sales Invoice", si.name)
+            pe.update({
+                "mode_of_payment": refund,
+                "paid_from": paid_from,
+                "posting_date": getdate(d.get("date")),
+                "reference_no": si.name,
+                "reference_date": getdate(d.get("date")),
+                "van_pos_opening_entry": _shift_for(p, d),
+                "remarks": _("Van sales refund · {0}").format(si.name),
+            })
+            pe.flags.ignore_permissions = True
+            pe.insert()
+            pe.submit()
+            out["refund_entry"] = pe.name
+    return out
+
+
+def _make_damage(p, d):
+    """Damaged / expired stock found in the van: moved to the damaged
+    warehouse, or written off (Material Issue) when none is set."""
+    found = _existing("Stock Entry", d["localId"])
+    if found:
+        return {"name": found.name}
+    lines = [l for l in d.get("lines") or [] if flt(l.get("qty")) > 0]
+    if not lines:
+        frappe.throw(_("Nothing to mark as damaged"))
+    damaged_wh = p.get("van_damaged_warehouse")
+    se = frappe.new_doc("Stock Entry")
+    se.update({
+        "stock_entry_type": "Material Transfer" if damaged_wh else "Material Issue",
+        "purpose": "Material Transfer" if damaged_wh else "Material Issue",
+        "company": p.company,
+        "posting_date": getdate(d.get("date")),
+        "set_posting_time": 1,
+        "from_warehouse": p.warehouse,
+        "to_warehouse": damaged_wh or None,
+        "van_sales_id": d["localId"],
+        "remarks": _("Van damage · {0}{1}").format(p.name, f" · {d.get('reason')}" if d.get("reason") else ""),
+    })
+    for l in lines:
+        se.append("items", {
+            "item_code": l["item_code"],
+            "qty": flt(l["qty"]),
+            "s_warehouse": p.warehouse,
+            "t_warehouse": damaged_wh or None,
+            "cost_center": p.cost_center,
+            "description": cstr(l.get("reason")) or None,
+        })
+    se.flags.ignore_permissions = True
+    se.insert()
+    se.submit()
+    return {"name": se.name}
+
+
+def _make_stock_count(p, d):
+    """End-of-day physical count of the van. Rows whose counted qty differs
+    from ERPNext's go on a Stock Reconciliation: submitted (Adjust stock),
+    left as Draft for a supervisor (Supervisor review), or not made at all
+    (Record only — the variance is only returned)."""
+    from erpnext.stock.utils import get_stock_balance
+
+    found = _existing("Stock Reconciliation", d["localId"])
+    if found:
+        return {"name": found.name}
+    mode = cstr(p.get("van_stock_count_mode")) or "Supervisor review"
+    date = getdate(d.get("date"))
+    time = nowtime() if date == getdate(nowdate()) else "23:59:59"
+    rows, variance = [], []
+    for l in d.get("lines") or []:
+        code, counted = l["item_code"], flt(l.get("counted"))
+        qty, rate = get_stock_balance(code, p.warehouse, date, time, with_valuation_rate=True)[:2]
+        diff = counted - flt(qty)
+        if abs(diff) < 1e-6:
+            continue
+        rate = flt(rate) or flt(frappe.db.get_value("Item", code, "valuation_rate"))
+        variance.append({"item_code": code, "system": flt(qty), "counted": counted, "diff": diff, "value": diff * rate})
+        rows.append({"item_code": code, "warehouse": p.warehouse, "qty": counted, "valuation_rate": rate,
+                     "cost_center": p.cost_center})
+    total = sum(v["value"] for v in variance)
+    if not rows:
+        return {"name": _("No difference"), "variance": [], "variance_value": 0}
+    if mode == "Record only":
+        text = "<br>".join(f"{v['item_code']}: system {v['system']:g}, counted {v['counted']:g}, diff {v['diff']:+g}" for v in variance)
+        shift = _shift_for(p, d)
+        if shift:
+            frappe.get_doc("POS Opening Entry", shift).add_comment(
+                "Comment", _("Van stock count {0} ({1}):<br>{2}").format(date, frappe.session.user, text))
+        else:
+            frappe.log_error(title=f"Van stock count variance: {p.name} {date}", message=text)
+        return {"name": _("Recorded · {0} items differ").format(len(rows)), "variance": variance, "variance_value": total}
+    sr = frappe.new_doc("Stock Reconciliation")
+    sr.update({
+        "company": p.company,
+        "purpose": "Stock Reconciliation",
+        "posting_date": date,
+        "posting_time": time,
+        "set_posting_time": 1,
+        "cost_center": p.cost_center,
+        "van_sales_id": d["localId"],
+    })
+    for r in rows:
+        sr.append("items", r)
+    sr.flags.ignore_permissions = True
+    sr.insert()
+    if d.get("note"):
+        sr.add_comment("Comment", _("Van count note: {0}").format(cstr(d["note"])))
+    if mode == "Adjust stock":
+        sr.submit()
+    return {"name": sr.name, "variance": variance, "variance_value": total, "docstatus": sr.docstatus}
+

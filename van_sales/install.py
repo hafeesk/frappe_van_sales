@@ -2,7 +2,8 @@ import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 ROLE = "Van Sales User"
-DOCTYPES = ("Sales Invoice", "Payment Entry", "Material Request", "POS Opening Entry", "POS Closing Entry")
+DOCTYPES = ("Sales Invoice", "Payment Entry", "Material Request", "POS Opening Entry", "POS Closing Entry",
+            "Stock Entry", "Stock Reconciliation")
 
 
 def setup():
@@ -46,6 +47,30 @@ def setup():
         "insert_after": "print_format",
         "description": "Printed at the bottom of receipts from the Van Sales app.",
     }]}, update=True)
+
+    # where damaged stock goes (van damage and damaged customer returns), and how
+    # the end-of-day stock count is handled
+    create_custom_fields({"POS Profile": [
+        {
+            "fieldname": "van_damaged_warehouse",
+            "label": "Van Damaged Warehouse",
+            "fieldtype": "Link",
+            "options": "Warehouse",
+            "insert_after": "van_receipt_footer",
+            "description": "Damaged / expired stock from the van and damaged customer returns go here. "
+                           "Empty: van damage is written off (Material Issue) and damaged returns are refused.",
+        },
+        {
+            "fieldname": "van_stock_count_mode",
+            "label": "Van Stock Count Variance",
+            "fieldtype": "Select",
+            "options": "Adjust stock\nSupervisor review\nRecord only",
+            "default": "Supervisor review",
+            "insert_after": "van_damaged_warehouse",
+            "description": "End-of-day count from the app. Adjust stock: submits a Stock Reconciliation. "
+                           "Supervisor review: saves it as Draft to approve. Record only: keeps the count, no stock change.",
+        },
+    ]}, update=True)
 
     if not frappe.db.exists("Role", ROLE):
         frappe.get_doc({"doctype": "Role", "role_name": ROLE, "desk_access": 0}).insert(ignore_permissions=True)
